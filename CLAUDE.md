@@ -46,7 +46,9 @@ touched.
 
 ## SITG import (`ch.perimetre.sitg`)
 
-Source: `https://vector.sitg.ge.ch/arcgis/rest/services/Hosted/SIT_AUTOR_DOSSIER/FeatureServer/0/query`
+Source: the layer `https://vector.sitg.ge.ch/arcgis/rest/services/SIT_AUTOR_DOSSIER/FeatureServer/0`
+(`perimetre.sitg.dossier-layer-url`, env **`SITG_DOSSIER_LAYER_URL`**: if SITG moves it again, set it and recreate
+the backend, no rebuild), queried at `<layer>/query`
 with `outFields=*`, `outSR=4326`, `f=geojson`, `orderByFields=objectid ASC`,
 `resultRecordCount=1000`, `resultOffset` paging. Continue while a page returns 1000 features or
 `properties.exceededTransferLimit` is true; stop on a short page or an empty one.
@@ -63,6 +65,19 @@ with `outFields=*`, `outSR=4326`, `f=geojson`, `orderByFields=objectid ASC`,
   "Data facts") and a full pass right after an incremental found nothing more (2026-10-27), but one earlier
   observation (statut changed on 21.09, `date_maj_2` stayed 27.08) says it may not always; the weekly full
   pass catches any such miss. Events are detected the same way.
+- **Layer move (2026-11/12):** until 2026-11 the layer was `.../services/Hosted/SIT_AUTOR_DOSSIER/FeatureServer/0`
+  with lower-case fields. Around 2026-11-11 SITG published it at the services root with **UPPER-CASE** field names
+  (`ID_DOSSIER`, `DATE_MAJ_2`…, plus `NOM_DOSSIER`, `NO_DOSSIER`, `NO_COMPLEMENTAIRE`, `ORIGINE`) and stopped updating
+  the Hosted copy (newest stamp 2026-11-10: every run STALE_SOURCE from 11-14), then removed it on 2026-12-02 (HTTP 404:
+  every run FAILED). Same ids, statut vocabulary and query syntax. Caught up on 2026-12-10 by a full run (1,122 events).
+- **Source checks** (`SitgSourceException`, before anything is written; the run ends FAILED, a scheduled one pings
+  `/fail`, the message says what changed): every run first reads the layer's description (`<layer>?f=json`) and
+  refuses it when it is gone (404, with what to do), not a point layer, or lacks one of the fields below (any letter
+  case; `SitgClient.REQUIRED_FIELDS`). Attribute names are read case-insensitively. The batch is refused when every
+  feature, or ≥ 10 and > 10% of them, lack id/type/`date_maj_2`/point (a few are skipped with a WARN), or when ≥ 10
+  and > 10% of the dossiers carry a statut outside the table below and its known IGNORE values (a renamed vocabulary
+  would otherwise turn every dossier IGNORE silently, then flood events once fixed); a few unknown ones are WARNed
+  and imported as IGNORE.
 - **Field mapping:** `id_dossier` (business key, PK) · `type_dossier` · `type_operation` · `operation` ·
   `description` · `statut` → `statut_sitg` · `date_depot` (epoch ms, UTC date) · `date_maj_2` →
   `date_maj_sitg` (epoch ms) · `lien_sad` · Point lon/lat → `geom` (`ST_SetSRID(ST_MakePoint(lon,lat),4326)`).
@@ -105,7 +120,8 @@ with `outFields=*`, `outSR=4326`, `f=geojson`, `orderByFields=objectid ASC`,
   but does not fail the run (the import is committed; its notifications stay PENDING).
   **Every run** (scheduled or `/admin/import`) inserts a RUNNING `job_run` row, then sets SUCCESS,
   FAILED (import threw: nothing written, counters null, `error_message`), DISPATCH_FAILED (import
-  committed, dispatch threw) or STALE_SOURCE (see below), and logs one line `Job run <id> <job_name>
+  committed, dispatch threw, or a push failed for another reason than an invalid token: FCM down or credentials
+  revoked, subscribers missed it; `DispatchResult.sendFailures`) or STALE_SOURCE (see below), and logs one line `Job run <id> <job_name>
   (<trigger>) <status>: fetched= changed= notified= pushes= fcm_errors= max_date_maj= durationMs=` (WARN
   for STALE_SOURCE, else INFO). **Source freshness:** `max_date_maj_sitg` = the newest `date_maj_2` the
   run fetched (V7). When it is more than 4 days (`ImportJob.MAX_SOURCE_AGE`) before the run's start, or
@@ -119,7 +135,8 @@ with `outFields=*`, `outSR=4326`, `f=geojson`, `orderByFields=objectid ASC`,
   GROUPE_CHANGE), not upserted rows (every re-fetched row is "updated"). RUNNING rows found at startup
   (a restart mid-run) are marked FAILED. **Dead-man's switch** (`HealthcheckPinger`): with env
   `HEALTHCHECK_PING_URL` (healthchecks.io), scheduled runs only POST `<url>/start`, then `<url>` on
-  SUCCESS or `<url>/fail` (summary as body); manual runs never ping. Unset/blank = no-op; a failed ping
+  SUCCESS or `<url>/fail` (summary as body); manual runs ping only with `POST /admin/import?…&ping=true` (to turn
+  the check green after a fix). Unset/blank = no-op; a failed ping
   is a WARN (without the URL) and never fails the run; 10 s timeouts. The healthchecks.io check's
   schedule must match `perimetre.import.incremental-cron`.
   At startup `ScheduleReport` logs one `Scheduled … cron "…", next run …` line per registered cron task
@@ -353,8 +370,8 @@ with a new `source`, not needed yet).
 
 ## API
 
-- `POST /admin/import?mode=incremental|full` (default incremental): runs import + dispatch
-  synchronously and returns `{mode, fetched, inserted, updated, events, notifications, pushes,
+- `POST /admin/import?mode=incremental|full&ping=false|true` (defaults incremental, false): runs import + dispatch
+  synchronously (`ping=true`: reports to `HEALTHCHECK_PING_URL` like a scheduled run) and returns `{mode, fetched, inserted, updated, events, notifications, pushes,
   durationMs}` plus `jobRunId` and `fcmErrors`; 409 when an import is already running, 400 for an
   unknown mode. `mode=full` is also how to trigger the weekly full refresh by hand.
 - `POST /admin/test-push?subscription_id=<uuid>` (all profiles, behind `ADMIN_TOKEN`): one real push
@@ -648,7 +665,8 @@ Setup (once per Firebase project; Android still needs steps 1 and 3):
 
 - Unit: `SitgMappingTest` (statut → groupe, flags), `ChangeDetectorTest` (event rules incl.
   bootstrap), `SitgClientRetryTest` (reset, timeout, truncated body, 5xx and ArcGIS errors against a raw
-  local HTTP server), `LatePublicationTest` (configured crons + cursor: a batch published up to 2 days
+  local HTTP server; upper-case fields, 404 = clear "layer not found", schema check), `SitgSourceGuardTest` (skipped
+  features and unknown statut thresholds), `DispatchFailureIntegrationTest` (a non-token push failure counted apart), `LatePublicationTest` (configured crons + cursor: a batch published up to 2 days
   late is still fetched, every day of 2026; full ≥ 10 min after the incremental), `PushPlannerTest` (≤ 3 / > 3 summary rule counted in events, one push per event and
   device), `PushMessagesTest` (payload wording, label vocabulary, truncation, place names, summary per
   place), `AdminTokenFilterTest` (bearer check, prod requires a ≥ 32-char token),
@@ -663,7 +681,8 @@ Setup (once per Firebase project; Android still needs steps 1 and 3):
   API mapped onto devices (same id, token refresh, label vs address, delete), one push per event and
   device naming both perimeters + device feed, test push (sent, 429 + `Retry-After` within a minute,
   sent again after it, 404). `ImportJobRunTest` (SitgImporter and the pinger
-  mocked): `job_run` row on success and FAILED on exception, STALE_SOURCE + `/fail` ping on a source
+  mocked, and the dispatcher): `job_run` row on success and FAILED on exception, DISPATCH_FAILED on a
+  non-token push failure (an invalid token alone stays SUCCESS), `ping=true` on a manual run, STALE_SOURCE + `/fail` ping on a source
   older than 4 days or an empty fetch, `/admin/job-runs` newest first with `max_date_maj_sitg`.
   `SourceFreshnessTest` (unit): the 4-day boundary (a 3-day stamp gap is not stale), newest date of a run.
 - Parcels: `ParcelleLinkIntegrationTest` (spatial join on two adjacent test parcels in the lake, rolled back:

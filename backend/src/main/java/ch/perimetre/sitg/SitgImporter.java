@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,6 +35,11 @@ public class SitgImporter {
     private static final Duration CURSOR_OVERLAP = Duration.ofDays(3);
     // Safety net: the weekly full pass re-reads everything modified since then, whatever the cursor missed.
     private static final Instant FULL_SINCE = Instant.parse("2025-01-01T00:00:00Z");
+    // Refuse a run where this share of the features cannot be imported (and at least MIN_SUSPECT of them): a few
+    // broken features are skipped with a WARN, a broken layer fails the run loudly instead of importing nothing
+    // or every dossier as IGNORE. 2026-12: 0 skipped and 0 unknown statuts among 22,101 features.
+    private static final double MAX_SUSPECT_SHARE = 0.10;
+    private static final int MIN_SUSPECT = 10;
 
     private final SitgClient client;
     private final DossierRepository dossiers;
@@ -80,6 +86,7 @@ public class SitgImporter {
             log.info("SITG {} import starting, last_run={} since={} bootstrapped={}",
                     mode, state.lastRun(), since, state.bootstrapped());
 
+            client.checkSchema();
             List<SitgPage.Feature> features = client.fetchModifiedSince(since);
             List<Dossier> rows = toDossiers(features);
 
@@ -131,7 +138,13 @@ public class SitgImporter {
                 .orElse(null);
     }
 
-    private static List<Dossier> toDossiers(List<SitgPage.Feature> features) {
+    /**
+     * Maps features to rows, de-duplicated by id. Skips features missing an id, type, {@code date_maj_2} or
+     * point geometry (WARN), but refuses the whole batch when too many are skipped or carry an unknown statut.
+     *
+     * @throws SitgSourceException when the batch looks like a changed source rather than a few bad features
+     */
+    static List<Dossier> toDossiers(List<SitgPage.Feature> features) {
         // Keyed by id_dossier: offset paging can return a dossier twice; the last occurrence wins.
         Map<String, Dossier> rows = new LinkedHashMap<>();
         int skipped = 0;
@@ -161,7 +174,29 @@ public class SitgImporter {
         if (skipped > 0) {
             log.warn("SITG import skipped {} features missing id, type, date_maj_2 or geometry", skipped);
         }
+        if (skipped > 0 && (skipped == features.size() || suspect(skipped, features.size()))) {
+            throw new SitgSourceException("SITG import refused: " + skipped + " of " + features.size()
+                    + " features lack id_dossier, type_dossier, date_maj_2 or a point geometry (field names or"
+                    + " geometry changed?)");
+        }
+        Map<String, Integer> unknown = new TreeMap<>();
+        rows.values().stream().map(Dossier::statutSitg).filter(s -> !SitgMapping.isKnownStatut(s))
+                .forEach(s -> unknown.merge(s, 1, Integer::sum));
+        int unknownCount = unknown.values().stream().mapToInt(Integer::intValue).sum();
+        if (unknownCount > 0) {
+            log.warn("SITG import: {} dossiers with a statut not in the mapping (imported as IGNORE): {}",
+                    unknownCount, unknown);
+        }
+        if (suspect(unknownCount, rows.size())) {
+            throw new SitgSourceException("SITG import refused: " + unknownCount + " of " + rows.size()
+                    + " dossiers have a statut the mapping does not know " + unknown + " (vocabulary changed?)."
+                    + " Map them in SitgMapping before importing, or every one becomes IGNORE without an event.");
+        }
         return new ArrayList<>(rows.values());
+    }
+
+    private static boolean suspect(int count, int total) {
+        return count >= MIN_SUSPECT && count > total * MAX_SUSPECT_SHARE;
     }
 
     private static long elapsedMs(long startNanos) {

@@ -18,15 +18,19 @@ class ImportController {
         this.job = job;
     }
 
-    /** {@code mode=incremental} (default) or {@code full}; 409 if an import is already running. */
+    /**
+     * {@code mode=incremental} (default) or {@code full}; 409 if an import is already running. {@code ping=true}
+     * reports the run to the healthchecks.io check like a scheduled one (to turn it green after a fix).
+     */
     @PostMapping("/admin/import")
-    ImportJob.RunResult runImport(@RequestParam(defaultValue = "incremental") String mode) {
+    ImportJob.RunResult runImport(@RequestParam(defaultValue = "incremental") String mode,
+            @RequestParam(defaultValue = "false") boolean ping) {
         ImportMode parsed;
         try {
             parsed = ImportMode.parse(mode);
         } catch (IllegalArgumentException e) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage());
         }
-        return job.run(parsed, Trigger.MANUAL);
+        return job.run(parsed, Trigger.MANUAL, ping);
     }
 }

@@ -2,12 +2,14 @@ package ch.perimetre.sitg;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -17,6 +19,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -28,10 +31,12 @@ import org.springframework.transaction.annotation.Transactional;
 
 import ch.perimetre.job.HealthcheckPinger;
 import ch.perimetre.job.JobRun.Trigger;
+import ch.perimetre.notification.NotificationDispatcher;
+import ch.perimetre.notification.NotificationDispatcher.DispatchResult;
 
 /**
- * ImportJob writes one job_run row per run, SUCCESS, FAILED or STALE_SOURCE, served by /admin/job-runs. SITG
- * and the healthchecks pinger are mocked; runs against the local DB like the other context tests, rolled back
+ * ImportJob writes one job_run row per run, SUCCESS, FAILED, DISPATCH_FAILED or STALE_SOURCE, served by
+ * /admin/job-runs. SITG, the dispatcher and the healthchecks pinger are mocked; runs against the local DB like the other context tests, rolled back
  * afterwards.
  */
 @SpringBootTest(properties = { "FIREBASE_CREDENTIALS=", "HEALTHCHECK_PING_URL=" })
@@ -47,6 +52,9 @@ class ImportJobRunTest {
     @MockitoBean
     HealthcheckPinger pinger;
 
+    @MockitoBean
+    NotificationDispatcher dispatcher;
+
     @Autowired
     ImportJob job;
 
@@ -55,6 +63,11 @@ class ImportJobRunTest {
 
     @Autowired
     MockMvc mvc;
+
+    @BeforeEach
+    void noPushes() {
+        when(dispatcher.dispatch(any())).thenReturn(DispatchResult.NONE);
+    }
 
     @Test
     void successWritesARowWithTheCounters() {
@@ -116,6 +129,66 @@ class ImportJobRunTest {
 
         assertThat(row(id)).containsEntry("status", "STALE_SOURCE").containsEntry("max_date_maj_sitg", null);
         verify(pinger, never()).fail(anyString()); // manual runs never ping
+    }
+
+    @Test
+    void anEmptyFetchSaysSo() {
+        when(importer.run(ImportMode.INCREMENTAL))
+                .thenReturn(new SitgImporter.ImportResult(ImportMode.INCREMENTAL, 0, 0, 0, List.of(), null, 1));
+
+        long id = job.run(ImportMode.INCREMENTAL, Trigger.SCHEDULED).jobRunId();
+
+        assertThat((String) row(id).get("error_message")).isEqualTo(
+                "stale source: the run fetched no dossier (none stamped in the window, or none readable)");
+        verify(pinger).fail(contains("STALE_SOURCE"));
+    }
+
+    @Test
+    void aManualRunAskedToPingReportsToTheHealthcheck() throws Exception {
+        when(importer.run(ImportMode.INCREMENTAL))
+                .thenReturn(new SitgImporter.ImportResult(ImportMode.INCREMENTAL, 48, 9, 39, List.of(), YESTERDAY, 1));
+
+        mvc.perform(post("/admin/import").param("ping", "true")).andExpect(status().isOk());
+
+        verify(pinger).start();
+        verify(pinger).success(contains("(MANUAL) SUCCESS"));
+    }
+
+    @Test
+    void aManualRunDoesNotPingByDefault() throws Exception {
+        when(importer.run(ImportMode.INCREMENTAL))
+                .thenReturn(new SitgImporter.ImportResult(ImportMode.INCREMENTAL, 48, 9, 39, List.of(), YESTERDAY, 1));
+
+        mvc.perform(post("/admin/import")).andExpect(status().isOk());
+
+        verify(pinger, never()).start();
+        verify(pinger, never()).success(anyString());
+    }
+
+    @Test
+    void aPushFailingForAnotherReasonThanItsTokenIsADispatchFailure() {
+        when(importer.run(ImportMode.INCREMENTAL))
+                .thenReturn(new SitgImporter.ImportResult(ImportMode.INCREMENTAL, 48, 9, 39, List.of(7L), YESTERDAY, 1));
+        when(dispatcher.dispatch(List.of(7L))).thenReturn(new DispatchResult(2, 1, 1, 1));
+
+        long id = job.run(ImportMode.INCREMENTAL, Trigger.SCHEDULED).jobRunId();
+
+        Map<String, Object> row = row(id);
+        assertThat(row).containsEntry("status", "DISPATCH_FAILED").containsEntry("fcm_errors", 1);
+        assertThat((String) row.get("error_message")).startsWith("1 push(es) failed for another reason than an invalid token");
+        verify(pinger).fail(contains("DISPATCH_FAILED"));
+    }
+
+    @Test
+    void anInvalidTokenAloneIsNotAFailure() {
+        when(importer.run(ImportMode.INCREMENTAL))
+                .thenReturn(new SitgImporter.ImportResult(ImportMode.INCREMENTAL, 48, 9, 39, List.of(7L), YESTERDAY, 1));
+        when(dispatcher.dispatch(List.of(7L))).thenReturn(new DispatchResult(2, 1, 1, 0));
+
+        long id = job.run(ImportMode.INCREMENTAL, Trigger.SCHEDULED).jobRunId();
+
+        assertThat(row(id)).containsEntry("status", "SUCCESS").containsEntry("fcm_errors", 1);
+        verify(pinger).success(contains("SUCCESS"));
     }
 
     @Test

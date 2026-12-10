@@ -37,7 +37,32 @@ class SitgClientRetryTest {
              "properties":{"id_dossier":"APA 1/1","type_dossier":"APA","statut":"ENREGISTREMENT",
                            "date_depot":1793059200000,"date_maj_2":1793059200000}}]}""";
 
-    enum Reply { RESET, HANG, TRUNCATED, ERROR_500, ARCGIS_ERROR, OK }
+    // The layer as SITG serves it since 2026-11 (SIT_AUTOR_DOSSIER at the services root): upper-case names.
+    private static final String PAGE_UPPER_CASE = """
+            {"type":"FeatureCollection","features":[{"type":"Feature","id":178442,
+             "geometry":{"type":"Point","coordinates":[6.13,46.21]},
+             "properties":{"OBJECTID":178442,"ID_DOSSIER":"DP 341189/1","TYPE_DOSSIER":"DP","TYPE_OPERATION":"--",
+                           "NOM_DOSSIER":"Demande préalable","STATUT":"INSTRUCTION","DATE_DEPOT":1759190400000,
+                           "DESCRIPTION":"Surélévation de 2 niveaux","OPERATION":"Non renseigné","ORIGINE":"AC-DEM",
+                           "DATE_MAJ_2":1796256000000,"LIEN_SAD":"https://app2.ge.ch/sadconsult/dossier/DP/341189/1"}}],
+             "properties":{"exceededTransferLimit":false}}""";
+
+    private static final String LAYER_FIELDS = """
+            {"name":"OBJECTID","type":"esriFieldTypeOID"},{"name":"ID_DOSSIER","type":"esriFieldTypeString"},
+            {"name":"TYPE_DOSSIER","type":"esriFieldTypeString"},{"name":"TYPE_OPERATION","type":"esriFieldTypeString"},
+            {"name":"DATE_DEPOT","type":"esriFieldTypeDate"},{"name":"DESCRIPTION","type":"esriFieldTypeString"},
+            {"name":"OPERATION","type":"esriFieldTypeString"},{"name":"DATE_MAJ_2","type":"esriFieldTypeDate"},
+            {"name":"LIEN_SAD","type":"esriFieldTypeString"}""";
+
+    // SITG's answer for the old Hosted URL since 2026-12-02 (abridged).
+    private static final String NOT_FOUND_PAGE = """
+            <html lang="en"><head><title>Error: Service Hosted/SIT_AUTOR_DOSSIER/MapServer not found </title></head>
+            <body><b>Error: </b>Service Hosted/SIT_AUTOR_DOSSIER/MapServer not found <br/><b>Code: </b>404</body></html>""";
+
+    enum Reply {
+        RESET, HANG, TRUNCATED, ERROR_500, ARCGIS_ERROR, OK, OK_UPPER_CASE, NOT_FOUND, ARCGIS_NOT_FOUND,
+        LAYER_OK, LAYER_WITHOUT_STATUT, LAYER_POLYGON
+    }
 
     private final ConcurrentLinkedQueue<Reply> script = new ConcurrentLinkedQueue<>();
     private final AtomicInteger requests = new AtomicInteger();
@@ -50,7 +75,7 @@ class SitgClientRetryTest {
     void start() throws IOException {
         server = new ServerSocket(0);
         Thread.ofVirtual().start(this::acceptLoop);
-        client = new SitgClient("http://localhost:" + server.getLocalPort() + "/query", Duration.ofMillis(500),
+        client = new SitgClient("http://localhost:" + server.getLocalPort() + "/layer/0", Duration.ofMillis(500),
                 sleeps::add);
     }
 
@@ -124,6 +149,79 @@ class SitgClientRetryTest {
         assertThat(sleeps).isEmpty();
     }
 
+    @Test
+    void upperCaseFieldNamesAreRead() {
+        script(Reply.OK_UPPER_CASE);
+
+        SitgPage.Attributes a = client.fetchModifiedSince(Instant.EPOCH).getFirst().properties();
+
+        assertThat(a.idDossier()).isEqualTo("DP 341189/1");
+        assertThat(a.typeDossier()).isEqualTo("DP");
+        assertThat(a.typeOperation()).isEqualTo("--");
+        assertThat(a.operation()).isEqualTo("Non renseigné");
+        assertThat(a.description()).isEqualTo("Surélévation de 2 niveaux");
+        assertThat(a.statut()).isEqualTo("INSTRUCTION");
+        assertThat(a.dateDepot()).isEqualTo(1759190400000L);
+        assertThat(a.dateMaj2()).isEqualTo(1796256000000L);
+        assertThat(a.lienSad()).isEqualTo("https://app2.ge.ch/sadconsult/dossier/DP/341189/1");
+    }
+
+    @Test
+    void aMissingLayerFailsWithAMessageSayingWhatToDo() {
+        script(Reply.NOT_FOUND, Reply.OK);
+
+        assertThatThrownBy(() -> client.fetchModifiedSince(Instant.EPOCH))
+                .isInstanceOf(SitgSourceException.class)
+                .hasMessageContaining("SITG layer not found (HTTP 404)")
+                .hasMessageContaining("/layer/0")
+                .hasMessageContaining("SITG_DOSSIER_LAYER_URL")
+                .hasMessageNotContaining("<html");
+        assertThat(requests).hasValue(1);
+    }
+
+    @Test
+    void anArcgisNotFoundBodyIsAMissingLayerToo() {
+        script(Reply.ARCGIS_NOT_FOUND);
+
+        assertThatThrownBy(() -> client.fetchModifiedSince(Instant.EPOCH))
+                .isInstanceOf(SitgSourceException.class).hasMessageContaining("SITG layer not found");
+    }
+
+    @Test
+    void theSchemaCheckAcceptsTheCurrentLayer() {
+        script(Reply.LAYER_OK);
+
+        client.checkSchema();
+
+        assertThat(requests).hasValue(1);
+    }
+
+    @Test
+    void theSchemaCheckRefusesALayerWithoutARequiredField() {
+        script(Reply.LAYER_WITHOUT_STATUT);
+
+        assertThatThrownBy(client::checkSchema)
+                .isInstanceOf(SitgSourceException.class)
+                .hasMessageContaining("SITG schema changed")
+                .hasMessageContaining("lacks field(s) [statut]");
+    }
+
+    @Test
+    void theSchemaCheckRefusesANonPointLayer() {
+        script(Reply.LAYER_POLYGON);
+
+        assertThatThrownBy(client::checkSchema)
+                .isInstanceOf(SitgSourceException.class).hasMessageContaining("esriGeometryPolygon");
+    }
+
+    @Test
+    void theSchemaCheckReportsAMissingLayer() {
+        script(Reply.NOT_FOUND);
+
+        assertThatThrownBy(client::checkSchema)
+                .isInstanceOf(SitgSourceException.class).hasMessageContaining("SITG layer not found (HTTP 404)");
+    }
+
     private void script(Reply... replies) {
         script.addAll(List.of(replies));
     }
@@ -158,10 +256,23 @@ class SitgClientRetryTest {
                 case ARCGIS_ERROR -> write(out, 200, """
                         {"error":{"code":400,"message":"Invalid query","details":[]}}""");
                 case OK -> write(out, 200, PAGE);
+                case OK_UPPER_CASE -> write(out, 200, PAGE_UPPER_CASE);
+                case NOT_FOUND -> write(out, 404, NOT_FOUND_PAGE);
+                case ARCGIS_NOT_FOUND -> write(out, 200, """
+                        {"error":{"code":404,"message":"Service Hosted/SIT_AUTOR_DOSSIER/MapServer not found ","details":[]}}""");
+                case LAYER_OK -> write(out, 200, layer("esriGeometryPoint", true));
+                case LAYER_WITHOUT_STATUT -> write(out, 200, layer("esriGeometryPoint", false));
+                case LAYER_POLYGON -> write(out, 200, layer("esriGeometryPolygon", true));
             }
         } catch (IOException | InterruptedException ignored) {
             // the client gave up on this connection
         }
+    }
+
+    private static String layer(String geometryType, boolean withStatut) {
+        return "{\"name\":\"SIT_AUTOR_DOSSIER\",\"geometryType\":\"" + geometryType + "\",\"fields\":["
+                + LAYER_FIELDS + (withStatut ? ",{\"name\":\"STATUT\",\"type\":\"esriFieldTypeString\"}" : "")
+                + "]}";
     }
 
     private static void readRequestHead(InputStream in) throws IOException {
@@ -185,7 +296,12 @@ class SitgClientRetryTest {
     }
 
     private static byte[] head(int status, int contentLength) {
-        return ("HTTP/1.1 " + status + (status == 200 ? " OK" : " Internal Server Error") + "\r\n"
+        String reason = switch (status) {
+            case 200 -> " OK";
+            case 404 -> " Not Found";
+            default -> " Internal Server Error";
+        };
+        return ("HTTP/1.1 " + status + reason + "\r\n"
                 + "Content-Type: application/json\r\nContent-Length: " + contentLength + "\r\n"
                 + "Connection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8);
     }

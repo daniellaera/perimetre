@@ -38,15 +38,17 @@ public class NotificationDispatcher {
 
     /**
      * {@code notifications}: rows created; {@code pushes}: pushes sent successfully; {@code pushErrors}:
-     * pushes that failed (invalid token or any other error).
+     * pushes that failed (invalid token or any other error); {@code sendFailures}: those of them that failed for
+     * another reason than an invalid token (FCM down, credentials revoked...): subscribers missed them, and
+     * ImportJob reports the run as DISPATCH_FAILED. An invalid token is an uninstalled app, not an incident.
      */
-    public record DispatchResult(int notifications, int pushes, int pushErrors) {
+    public record DispatchResult(int notifications, int pushes, int pushErrors, int sendFailures) {
 
-        public static final DispatchResult NONE = new DispatchResult(0, 0, 0);
+        public static final DispatchResult NONE = new DispatchResult(0, 0, 0, 0);
     }
 
-    /** Per device: pushes sent and pushes failed. */
-    private record SendResult(int sent, int failed) {
+    /** Per device: pushes sent, pushes failed, and of those the ones not due to an invalid token. */
+    private record SendResult(int sent, int failed, int sendFailures) {
     }
 
     public DispatchResult dispatch(List<Long> eventIds) {
@@ -59,14 +61,16 @@ public class NotificationDispatcher {
                         Collectors.toList()));
         int pushes = 0;
         int errors = 0;
+        int sendFailures = 0;
         for (Map.Entry<UUID, List<PendingNotification>> entry : byDevice.entrySet()) {
             SendResult result = sendTo(entry.getKey(), entry.getValue());
             pushes += result.sent();
             errors += result.failed();
+            sendFailures += result.sendFailures();
         }
-        log.info("Dispatched {} events: {} notifications, {} pushes ({} failed) to {} devices",
-                eventIds.size(), created, pushes, errors, byDevice.size());
-        return new DispatchResult(created, pushes, errors);
+        log.info("Dispatched {} events: {} notifications, {} pushes ({} failed, {} not for an invalid token) to {} devices",
+                eventIds.size(), created, pushes, errors, sendFailures, byDevice.size());
+        return new DispatchResult(created, pushes, errors, sendFailures);
     }
 
     private SendResult sendTo(UUID deviceId, List<PendingNotification> pending) {
@@ -74,6 +78,7 @@ public class NotificationDispatcher {
         List<PlannedPush> plan = PushPlanner.plan(pending);
         int sent = 0;
         int failed = 0;
+        int sendFailures = 0;
         for (int i = 0; i < plan.size(); i++) {
             PlannedPush push = plan.get(i);
             PushResult result = send(token, push.message());
@@ -86,6 +91,7 @@ public class NotificationDispatcher {
                     log.warn("Push to device {} failed: {}", deviceId, result.error());
                     notifications.markFailed(push.notificationIds(), result.error());
                     failed++;
+                    sendFailures++;
                 }
                 case INVALID_TOKEN -> {
                     notifications.markFailed(push.notificationIds(), result.error());
@@ -100,14 +106,14 @@ public class NotificationDispatcher {
                         log.info("Deleted device {} and its subscriptions after {} invalid-token failures",
                                 deviceId, failures);
                     }
-                    return new SendResult(sent, failed + 1);
+                    return new SendResult(sent, failed + 1, sendFailures);
                 }
             }
         }
         if (sent > 0) {
             devices.resetTokenFailures(deviceId);
         }
-        return new SendResult(sent, failed);
+        return new SendResult(sent, failed, sendFailures);
     }
 
     private PushResult send(String token, PushMessage message) {

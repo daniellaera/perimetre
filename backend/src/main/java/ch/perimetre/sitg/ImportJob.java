@@ -24,9 +24,10 @@ import ch.perimetre.notification.NotificationDispatcher.DispatchResult;
 
 /**
  * Import followed by notification dispatch; scheduled, and serialised by an in-process lock. Every run
- * writes one {@code job_run} row and one INFO summary line; scheduled runs also ping HEALTHCHECK_PING_URL.
- * A run whose newest fetched {@code date_maj_2} is older than {@link #MAX_SOURCE_AGE} ends STALE_SOURCE
- * (pinged as a failure): SITG normally publishes every day.
+ * writes one {@code job_run} row and one INFO summary line; scheduled runs (and manual ones asked to) also ping
+ * HEALTHCHECK_PING_URL. A run whose newest fetched {@code date_maj_2} is older than {@link #MAX_SOURCE_AGE} ends
+ * STALE_SOURCE (pinged as a failure): SITG normally publishes every day. A run whose dispatch threw, or where a
+ * push failed for another reason than an invalid token, ends DISPATCH_FAILED (pinged as a failure too).
  */
 @Component
 class ImportJob {
@@ -74,27 +75,32 @@ class ImportJob {
         runScheduled(ImportMode.FULL);
     }
 
+    /** {@link #run(ImportMode, Trigger, boolean)}, pinging the healthcheck for scheduled runs only. */
+    RunResult run(ImportMode mode, Trigger trigger) {
+        return run(mode, trigger, trigger == Trigger.SCHEDULED);
+    }
+
     /**
      * Runs the import, then dispatches the events it created. A dispatch failure is logged but does not fail
      * the run: the import is committed and its notifications stay PENDING (the job_run row says
-     * DISPATCH_FAILED).
+     * DISPATCH_FAILED). With {@code ping}, the run reports to HEALTHCHECK_PING_URL like a scheduled one (a manual
+     * run after a fix turns the check green again).
      *
      * @throws ImportAlreadyRunningException when another run holds the lock
      */
-    RunResult run(ImportMode mode, Trigger trigger) {
+    RunResult run(ImportMode mode, Trigger trigger, boolean ping) {
         if (!lock.tryLock()) {
             throw new ImportAlreadyRunningException();
         }
         try {
-            return runLocked(mode, trigger);
+            return runLocked(mode, trigger, ping);
         } finally {
             lock.unlock();
         }
     }
 
-    private RunResult runLocked(ImportMode mode, Trigger trigger) {
+    private RunResult runLocked(ImportMode mode, Trigger trigger, boolean ping) {
         String jobName = "import-" + mode.name().toLowerCase(Locale.ROOT);
-        boolean ping = trigger == Trigger.SCHEDULED;
         if (ping) {
             pinger.start();
         }
@@ -113,10 +119,15 @@ class ImportJob {
                 dispatched = DispatchResult.NONE;
                 dispatchError = "dispatch failed: " + e;
             }
-            String staleError = isStale(imported.maxDateMaj(), startedAt)
-                    ? "stale source: newest date_maj_2 " + imported.maxDateMaj() + " is older than "
-                            + MAX_SOURCE_AGE.toDays() + " days"
-                    : null;
+            if (dispatchError == null && dispatched.sendFailures() > 0) {
+                dispatchError = dispatched.sendFailures() + " push(es) failed for another reason than an invalid"
+                        + " token (FCM?): their notifications are FAILED, see the backend log";
+            }
+            String staleError = !isStale(imported.maxDateMaj(), startedAt) ? null
+                    : imported.maxDateMaj() == null
+                            ? "stale source: the run fetched no dossier (none stamped in the window, or none readable)"
+                            : "stale source: newest date_maj_2 " + imported.maxDateMaj() + " is older than "
+                                    + MAX_SOURCE_AGE.toDays() + " days";
             Status status = dispatchError != null ? Status.DISPATCH_FAILED
                     : staleError != null ? Status.STALE_SOURCE : Status.SUCCESS;
             String error = dispatchError != null ? dispatchError : staleError;

@@ -2,6 +2,7 @@ package ch.perimetre.sitg;
 
 import java.util.List;
 
+import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
@@ -35,8 +36,11 @@ record SitgPage(List<Feature> features, PageProperties properties, Error error) 
     record Geometry(String type, List<Double> coordinates) {
     }
 
+    // Field names in any letter case: the Hosted layer served id_dossier, the current one (2026-11) ID_DOSSIER.
+    // SitgClient.checkSchema refuses a layer that lacks one of them.
     @JsonIgnoreProperties(ignoreUnknown = true)
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
+    @JsonFormat(with = JsonFormat.Feature.ACCEPT_CASE_INSENSITIVE_PROPERTIES)
     record Attributes(
             String idDossier,
             String typeDossier,

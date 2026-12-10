@@ -23,6 +23,11 @@ management:
       show-details: always
 
 perimetre:
+  sitg:
+    # SITG's building-permit layer (ArcGIS FeatureServer layer, not its /query). SITG moved it around 2026-11-11 from
+    # .../services/Hosted/SIT_AUTOR_DOSSIER/FeatureServer/0 (frozen, then 404 from 2026-12-02); if it moves again,
+    # set SITG_DOSSIER_LAYER_URL and restart: no rebuild needed. Every run checks the layer's fields first.
+    dossier-layer-url: ${SITG_DOSSIER_LAYER_URL:https://vector.sitg.ge.ch/arcgis/rest/services/SIT_AUTOR_DOSSIER/FeatureServer/0}
   import:
     # Europe/Zurich (the zone is fixed in ImportJob). SITG publishes each day's batch the next morning
     # before 09:16; a late batch is still fetched by the 3-day window (LatePublicationTest). Keep the
