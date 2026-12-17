@@ -1,6 +1,5 @@
 package ch.perimetre.sitg;
 
-import java.net.http.HttpClient;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -19,7 +18,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
@@ -40,7 +38,6 @@ class SitgClient {
             "description", "statut", "date_depot", "date_maj_2", "lien_sad");
     private static final String POINT = "esriGeometryPoint";
     private static final int PAGE_SIZE = 1000;
-    private static final Duration TIMEOUT = Duration.ofSeconds(60);
     // Per page: an I/O error is retried up to this many attempts, an HTTP 5xx once (SITG answers bad
     // queries with a 500 maintenance page, which retrying further would not fix).
     static final int MAX_ATTEMPTS = ArcgisRetry.MAX_ATTEMPTS;
@@ -54,14 +51,12 @@ class SitgClient {
 
     @Autowired
     SitgClient(@Value("${perimetre.sitg.dossier-layer-url}") String layerUrl) {
-        this(layerUrl, TIMEOUT, ArcgisRetry::sleep);
+        this(layerUrl, ArcgisRetry.READ_TIMEOUT, ArcgisRetry::sleep);
     }
 
     /** For tests: another URL, a short timeout, and a sleeper that records the backoff instead of waiting. */
     SitgClient(String layerUrl, Duration timeout, Consumer<Duration> sleeper) {
-        var requestFactory = new JdkClientHttpRequestFactory(
-                HttpClient.newBuilder().connectTimeout(timeout).build());
-        requestFactory.setReadTimeout(timeout);
+        var requestFactory = ArcgisRetry.requestFactory(timeout);
         this.layerUrl = layerUrl.endsWith("/") ? layerUrl.substring(0, layerUrl.length() - 1) : layerUrl;
         this.queryUrl = this.layerUrl + "/query";
         this.restClient = RestClient.builder().requestFactory(requestFactory).build();

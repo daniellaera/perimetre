@@ -149,6 +149,21 @@ public class ParcelleRepository {
     }
 
     private void lock() {
+        lockLinks(jdbc);
+    }
+
+    /** {@link #lockLinks(JdbcClient)} on this repository's connection. */
+    void lockLinks() {
+        lockLinks(jdbc);
+    }
+
+    /**
+     * Takes the link lock for the rest of the current transaction (re-entrant). The parcel and parcel-context imports
+     * take it as their transaction's first statement, so they never interleave (several scheduler threads since
+     * 2026-12-17): they rewrite the same link tables and {@code parcelle} rows, and a lock taken later, after row
+     * locks, could deadlock.
+     */
+    static void lockLinks(JdbcClient jdbc) {
         jdbc.sql("SELECT pg_advisory_xact_lock(:key)").param("key", LINK_LOCK).query().singleValue();
     }
 

@@ -1,6 +1,5 @@
 package ch.perimetre.parcelle;
 
-import java.net.http.HttpClient;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -9,7 +8,6 @@ import java.util.function.Consumer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
@@ -27,7 +25,6 @@ class ParcelleClient {
     private static final String QUERY_URL =
             "https://vector.sitg.ge.ch/arcgis/rest/services/CAD_PARCELLE_MENSU/FeatureServer/0/query";
     static final int PAGE_SIZE = 1000;
-    private static final Duration TIMEOUT = Duration.ofSeconds(60);
     // Only what the app needs. TYPE_PROPRI is an 8-value category (privé, DP communal...), not a name.
     // PROPRI_PUBLIQUE (names the public owner) and every other owner-related column are never requested.
     private static final String OUT_FIELDS =
@@ -42,14 +39,12 @@ class ParcelleClient {
     private final Consumer<Duration> sleeper;
 
     ParcelleClient() {
-        this(QUERY_URL, TIMEOUT, ArcgisRetry::sleep);
+        this(QUERY_URL, ArcgisRetry.READ_TIMEOUT, ArcgisRetry::sleep);
     }
 
     /** For tests: another URL, a short timeout, and a sleeper that records the backoff. */
     ParcelleClient(String queryUrl, Duration timeout, Consumer<Duration> sleeper) {
-        var requestFactory = new JdkClientHttpRequestFactory(
-                HttpClient.newBuilder().connectTimeout(timeout).build());
-        requestFactory.setReadTimeout(timeout);
+        var requestFactory = ArcgisRetry.requestFactory(timeout);
         this.queryUrl = queryUrl;
         this.restClient = RestClient.builder().requestFactory(requestFactory).build();
         this.sleeper = sleeper;

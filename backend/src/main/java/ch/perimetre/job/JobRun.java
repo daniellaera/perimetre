@@ -33,7 +33,8 @@ public record JobRun(
 
     public enum Status {
         // STALE_SOURCE: the run completed, but the newest date_maj_2 it fetched is older than 4 days.
-        RUNNING, SUCCESS, FAILED, DISPATCH_FAILED, STALE_SOURCE
+        // ABORTED: found RUNNING at startup (the backend stopped during the run, V11).
+        RUNNING, SUCCESS, FAILED, DISPATCH_FAILED, STALE_SOURCE, ABORTED
     }
 
     /** What a finished run counted and the newest date_maj_2 it saw; all null when the import itself failed. */

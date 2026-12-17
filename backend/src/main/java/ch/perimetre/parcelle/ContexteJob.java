@@ -14,11 +14,14 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.bind.annotation.ResponseStatus;
 
+import ch.perimetre.job.Failures;
 import ch.perimetre.job.HealthcheckPinger;
 import ch.perimetre.job.JobRun.Counters;
 import ch.perimetre.job.JobRun.Status;
 import ch.perimetre.job.JobRun.Trigger;
 import ch.perimetre.job.JobRunRepository;
+import ch.perimetre.job.RunDeadline;
+import ch.perimetre.job.RunPings;
 import ch.perimetre.sitg.ImportMode;
 
 /**
@@ -28,7 +31,8 @@ import ch.perimetre.sitg.ImportMode;
  * + {@code -incremental|-full} ({@code fetched}, {@code changed} = rows inserted, modified or removed,
  * {@code max_date_maj_sitg} = newest DATEDT; the notification counters are 0). One optional healthchecks.io
  * check for the whole sequence, env CONTEXTE_HEALTHCHECK_PING_URL (unset = no-op): it fails when any layer fails.
- * No staleness alarm: these layers are not stamped daily.
+ * No staleness alarm: these layers are not stamped daily. Each layer's run has its own {@link RunDeadline}; the
+ * scheduled sequence always ends with a success or {@code /fail} ping ({@link RunPings}), a skipped one included.
  */
 @Component
 class ContexteJob {
@@ -121,6 +125,12 @@ class ContexteJob {
     }
 
     private RunResult runOne(LayerImporter importer, ImportMode requested, Trigger trigger) {
+        try (RunDeadline deadline = RunDeadline.start(RunDeadline.DEFAULT)) {
+            return runOneReporting(importer, requested, trigger);
+        }
+    }
+
+    private RunResult runOneReporting(LayerImporter importer, ImportMode requested, Trigger trigger) {
         long start = System.nanoTime();
         Long runId = null;
         String jobName = importer.jobName() + "-" + requested.name().toLowerCase(Locale.ROOT);
@@ -135,16 +145,18 @@ class ContexteJob {
                     runId, jobName, trigger, r.fetched(), r.changed(), r.removed(), r.maxDate(), elapsed(start));
             return new RunResult(importer.source(), runId, r.mode(), r.fetched(), r.changed(), r.removed(),
                     elapsed(start));
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
+            // Throwable, not only RuntimeException: an Error must still end the job_run row.
+            String reason = Failures.describe(e);
             if (runId != null) {
                 try {
-                    runs.finish(runId, Status.FAILED, Counters.NONE, e.toString());
+                    runs.finish(runId, Status.FAILED, Counters.NONE, reason);
                 } catch (RuntimeException suppressed) {
                     e.addSuppressed(suppressed);
                 }
             }
             log.info("Job run {} {} ({}) FAILED: durationMs={} error={}", runId == null ? "-" : runId, jobName,
-                    trigger, elapsed(start), e);
+                    trigger, elapsed(start), reason);
             throw e;
         }
     }
@@ -152,16 +164,18 @@ class ContexteJob {
     private void runScheduled(ImportMode mode) {
         List<LayerImporter> selected = mode == ImportMode.FULL ? importers
                 : importers.stream().filter(LayerImporter::supportsIncremental).toList();
-        pinger.start();
-        try {
-            List<RunResult> results = run(selected, mode, Trigger.SCHEDULED);
-            pinger.success("parcel-context %s: %s".formatted(mode, results.stream()
-                    .map(r -> r.source() + " fetched=" + r.fetched() + " changed=" + r.changed()).toList()));
-        } catch (AlreadyRunningException e) {
-            log.warn("Scheduled parcel-context {} import skipped: another one is running", mode);
-        } catch (RuntimeException e) {
-            log.error("Scheduled parcel-context {} import failed: {}", mode, e.toString());
-            pinger.fail("parcel-context " + mode + " failed: " + e);
+        try (RunPings pings = RunPings.start(pinger, true)) {
+            try {
+                List<RunResult> results = run(selected, mode, Trigger.SCHEDULED);
+                pings.success("parcel-context %s: %s".formatted(mode, results.stream()
+                        .map(r -> r.source() + " fetched=" + r.fetched() + " changed=" + r.changed()).toList()));
+            } catch (AlreadyRunningException e) {
+                log.warn("Scheduled parcel-context {} import skipped: another one is running", mode);
+                pings.fail("parcel-context " + mode + " skipped: another parcel-context import is still running");
+            } catch (RuntimeException e) {
+                log.error("Scheduled parcel-context {} import failed: {}", mode, Failures.describe(e));
+                pings.fail("parcel-context " + mode + " failed: " + Failures.describe(e));
+            }
         }
     }
 

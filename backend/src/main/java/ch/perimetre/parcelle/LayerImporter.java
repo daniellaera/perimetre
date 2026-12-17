@@ -95,6 +95,7 @@ abstract class LayerImporter {
             log.info("{} {} import starting (requested {}), since={} bootstrapped={}", source(), mode, requested,
                     since, state.bootstrapped());
             Outcome o = tx.execute(status -> {
+                ParcelleRepository.lockLinks(jdbc); // first: see ParcelleRepository.lockLinks
                 Outcome outcome = importLayer(mode, since);
                 jdbc.sql("UPDATE sync_state SET last_run = now(), bootstrapped = true WHERE source = ?")
                         .param(source()).update();

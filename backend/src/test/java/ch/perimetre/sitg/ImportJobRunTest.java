@@ -13,6 +13,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.Date;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -24,10 +25,13 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.client.HttpServerErrorException;
 
 import ch.perimetre.job.HealthcheckPinger;
 import ch.perimetre.job.JobRun.Trigger;
@@ -205,6 +209,44 @@ class ImportJobRunTest {
                 .containsEntry("changed", null);
         assertThat((String) row.get("error_message")).contains("SITG down");
         assertThat(row.get("finished_at")).isNotNull();
+    }
+
+    @Test
+    void sitgInMaintenanceFailsWithAShortReasonInTheRowAndThePing() {
+        // 2026-12-17: SITG answered 503 with a maintenance page; the whole page went into the /fail ping and
+        // healthchecks.io refused it (413). The row and the ping now carry the status line only.
+        String page = SitgClientRetryTest.MAINTENANCE_PAGE;
+        when(importer.run(ImportMode.INCREMENTAL)).thenThrow(HttpServerErrorException.create(
+                "503 Service Unavailable: \"" + page + "\"", HttpStatus.SERVICE_UNAVAILABLE, "Service Unavailable",
+                new HttpHeaders(), page.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
+
+        assertThatThrownBy(() -> job.run(ImportMode.INCREMENTAL, Trigger.SCHEDULED))
+                .isInstanceOf(HttpServerErrorException.ServiceUnavailable.class);
+
+        String reason = "HttpServerErrorException$ServiceUnavailable: HTTP 503 Service Unavailable (page \"Maintenance\")";
+        Map<String, Object> row = row(jdbc.sql("SELECT max(id) FROM job_run").query(Long.class).single());
+        assertThat(row).containsEntry("status", "FAILED").containsEntry("error_message", reason);
+        verify(pinger).start();
+        org.mockito.ArgumentCaptor<String> body = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(pinger).fail(body.capture());
+        assertThat(body.getValue()).contains("import-incremental (SCHEDULED) FAILED")
+                .endsWith(" error=" + reason).hasSizeLessThan(400);
+        verify(pinger, never()).success(anyString());
+    }
+
+    @Test
+    void anErrorStillEndsTheRowAndPingsFail() {
+        // Not a RuntimeException: the old catch let it through without a /fail ping or a finished row.
+        when(importer.run(ImportMode.INCREMENTAL)).thenThrow(new NoClassDefFoundError("ch/perimetre/Missing"));
+
+        assertThatThrownBy(() -> job.run(ImportMode.INCREMENTAL, Trigger.SCHEDULED))
+                .isInstanceOf(NoClassDefFoundError.class);
+
+        Map<String, Object> row = row(jdbc.sql("SELECT max(id) FROM job_run").query(Long.class).single());
+        assertThat(row).containsEntry("status", "FAILED")
+                .containsEntry("error_message", "java.lang.NoClassDefFoundError: ch/perimetre/Missing");
+        assertThat(row.get("finished_at")).isNotNull();
+        verify(pinger).fail(contains("NoClassDefFoundError"));
     }
 
     @Test

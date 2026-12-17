@@ -12,11 +12,14 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.bind.annotation.ResponseStatus;
 
+import ch.perimetre.job.Failures;
 import ch.perimetre.job.HealthcheckPinger;
 import ch.perimetre.job.JobRun.Counters;
 import ch.perimetre.job.JobRun.Status;
 import ch.perimetre.job.JobRun.Trigger;
 import ch.perimetre.job.JobRunRepository;
+import ch.perimetre.job.RunDeadline;
+import ch.perimetre.job.RunPings;
 import ch.perimetre.sitg.ImportMode;
 
 /**
@@ -25,7 +28,8 @@ import ch.perimetre.sitg.ImportMode;
  * {@code fetched} = parcels fetched, {@code changed} = parcels inserted, modified or removed,
  * {@code max_date_maj_sitg} = newest DATEDT; {@code notified}, {@code pushes}, {@code fcm_errors} = 0).
  * Scheduled runs ping their own healthchecks.io check, env PARCELLE_HEALTHCHECK_PING_URL (unset = no-op).
- * There is no staleness alarm: unlike dossiers, parcels are not stamped every day.
+ * There is no staleness alarm: unlike dossiers, parcels are not stamped every day. Like the dossier import, every
+ * run has a {@link RunDeadline} and a pinging run always ends with a success or {@code /fail} ping ({@link RunPings}).
  */
 @Component
 class ParcelleJob {
@@ -80,10 +84,13 @@ class ParcelleJob {
     }
 
     private RunResult runLocked(ImportMode requested, Trigger trigger) {
-        boolean ping = trigger == Trigger.SCHEDULED;
-        if (ping) {
-            pinger.start();
+        try (RunPings pings = RunPings.start(pinger, trigger == Trigger.SCHEDULED);
+                RunDeadline deadline = RunDeadline.start(RunDeadline.DEFAULT)) {
+            return runReporting(requested, trigger, pings);
         }
+    }
+
+    private RunResult runReporting(ImportMode requested, Trigger trigger, RunPings pings) {
         long start = System.nanoTime();
         Long runId = null;
         String jobName = "parcelle-" + requested.name().toLowerCase(Locale.ROOT);
@@ -101,24 +108,22 @@ class ParcelleJob {
                     .formatted(runId, jobName, trigger, r.fetched(), r.changed(), r.removed(), r.relinked(),
                             r.maxDateMut(), durationMs);
             log.info(summary);
-            if (ping) {
-                pinger.success(summary);
-            }
+            pings.success(summary);
             return new RunResult(runId, r.mode(), r.fetched(), r.changed(), r.removed(), r.relinked(), durationMs);
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
+            // Throwable, not only RuntimeException: an Error must still end the job_run row and the ping.
+            String reason = Failures.describe(e);
             if (runId != null) {
                 try {
-                    runs.finish(runId, Status.FAILED, Counters.NONE, e.toString());
+                    runs.finish(runId, Status.FAILED, Counters.NONE, reason);
                 } catch (RuntimeException suppressed) {
                     e.addSuppressed(suppressed);
                 }
             }
             String summary = "Job run %s %s (%s) FAILED: durationMs=%d error=%s"
-                    .formatted(runId == null ? "-" : runId, jobName, trigger, elapsedMs(start), e);
+                    .formatted(runId == null ? "-" : runId, jobName, trigger, elapsedMs(start), reason);
             log.info(summary);
-            if (ping) {
-                pinger.fail(summary);
-            }
+            pings.fail(summary);
             throw e;
         }
     }
@@ -130,7 +135,7 @@ class ParcelleJob {
             log.warn("Scheduled parcel {} import skipped: another parcel import is running", mode);
         } catch (RuntimeException e) {
             // ParcelleImporter has already logged the failure with its stack trace.
-            log.error("Scheduled parcel {} import failed: {}", mode, e.toString());
+            log.error("Scheduled parcel {} import failed: {}", mode, Failures.describe(e));
         }
     }
 

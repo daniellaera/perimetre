@@ -14,11 +14,14 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.bind.annotation.ResponseStatus;
 
+import ch.perimetre.job.Failures;
 import ch.perimetre.job.HealthcheckPinger;
 import ch.perimetre.job.JobRun.Counters;
 import ch.perimetre.job.JobRun.Status;
 import ch.perimetre.job.JobRun.Trigger;
 import ch.perimetre.job.JobRunRepository;
+import ch.perimetre.job.RunDeadline;
+import ch.perimetre.job.RunPings;
 import ch.perimetre.notification.NotificationDispatcher;
 import ch.perimetre.notification.NotificationDispatcher.DispatchResult;
 
@@ -28,6 +31,8 @@ import ch.perimetre.notification.NotificationDispatcher.DispatchResult;
  * HEALTHCHECK_PING_URL. A run whose newest fetched {@code date_maj_2} is older than {@link #MAX_SOURCE_AGE} ends
  * STALE_SOURCE (pinged as a failure): SITG normally publishes every day. A run whose dispatch threw, or where a
  * push failed for another reason than an invalid token, ends DISPATCH_FAILED (pinged as a failure too).
+ * Every run has a {@link RunDeadline} and, when it pings, always ends with a success or {@code /fail} ping
+ * ({@link RunPings}), whatever ended it; failures are reported by a short reason ({@link Failures}).
  */
 @Component
 class ImportJob {
@@ -100,10 +105,14 @@ class ImportJob {
     }
 
     private RunResult runLocked(ImportMode mode, Trigger trigger, boolean ping) {
-        String jobName = "import-" + mode.name().toLowerCase(Locale.ROOT);
-        if (ping) {
-            pinger.start();
+        try (RunPings pings = RunPings.start(pinger, ping);
+                RunDeadline deadline = RunDeadline.start(RunDeadline.DEFAULT)) {
+            return runReporting(mode, trigger, pings);
         }
+    }
+
+    private RunResult runReporting(ImportMode mode, Trigger trigger, RunPings pings) {
+        String jobName = "import-" + mode.name().toLowerCase(Locale.ROOT);
         long start = System.nanoTime();
         Instant startedAt = Instant.now();
         Long runId = null;
@@ -117,7 +126,7 @@ class ImportJob {
             } catch (RuntimeException e) {
                 log.error("Notification dispatch failed for {} events", imported.eventIds().size(), e);
                 dispatched = DispatchResult.NONE;
-                dispatchError = "dispatch failed: " + e;
+                dispatchError = "dispatch failed: " + Failures.describe(e);
             }
             if (dispatchError == null && dispatched.sendFailures() > 0) {
                 dispatchError = dispatched.sendFailures() + " push(es) failed for another reason than an invalid"
@@ -141,30 +150,28 @@ class ImportJob {
             } else {
                 log.info(summary);
             }
-            if (ping) {
-                if (status == Status.SUCCESS) {
-                    pinger.success(summary);
-                } else {
-                    pinger.fail(summary + "\n" + error);
-                }
+            if (status == Status.SUCCESS) {
+                pings.success(summary);
+            } else {
+                pings.fail(summary + "\n" + error);
             }
             return new RunResult(runId, mode, imported.fetched(), imported.inserted(), imported.updated(),
                     imported.eventIds().size(), dispatched.notifications(), dispatched.pushes(),
                     dispatched.pushErrors(), durationMs);
-        } catch (RuntimeException e) {
+        } catch (Throwable e) {
+            // Throwable, not only RuntimeException: an Error must still end the job_run row and the ping.
+            String reason = Failures.describe(e);
             if (runId != null) {
                 try {
-                    runs.finish(runId, Status.FAILED, Counters.NONE, e.toString());
+                    runs.finish(runId, Status.FAILED, Counters.NONE, reason);
                 } catch (RuntimeException suppressed) {
                     e.addSuppressed(suppressed);
                 }
             }
             String summary = summary(runId, jobName, trigger, Status.FAILED, Counters.NONE, elapsedMs(start))
-                    + " error=" + e;
+                    + " error=" + reason;
             log.info(summary);
-            if (ping) {
-                pinger.fail(summary);
-            }
+            pings.fail(summary);
             throw e;
         }
     }
@@ -176,7 +183,7 @@ class ImportJob {
             log.warn("Scheduled {} import skipped: another import is running", mode);
         } catch (RuntimeException e) {
             // SitgImporter has already logged the failure with its stack trace.
-            log.error("Scheduled {} import failed: {}", mode, e.toString());
+            log.error("Scheduled {} import failed: {}", mode, Failures.describe(e));
         }
     }
 

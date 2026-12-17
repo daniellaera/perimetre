@@ -101,6 +101,7 @@ public class ParcelleImporter {
                     mode, requested, state.lastRun(), since, state.bootstrapped());
 
             ImportResult result = tx.execute(status -> {
+                parcelles.lockLinks();
                 long before = parcelles.count();
                 List<String> changed = new ArrayList<>();
                 Set<String> seen = new HashSet<>();

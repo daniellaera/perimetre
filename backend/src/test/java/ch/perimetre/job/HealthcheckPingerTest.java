@@ -1,14 +1,17 @@
 package ch.perimetre.job;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.content;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withServerError;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
 
@@ -46,10 +49,39 @@ class HealthcheckPingerTest {
     }
 
     @Test
+    void aFailedPingIsRetriedOnce() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo(URL + "/fail")).andRespond(withServerError());
+        server.expect(requestTo(URL + "/fail")).andExpect(content().string("boom")).andRespond(withSuccess());
+
+        new HealthcheckPinger(URL, builder).fail("boom");
+        server.verify();
+    }
+
+    @Test
+    void aLongBodyIsCutSoHealthchecksAcceptsIt() {
+        // 2026-12-17: a 503 maintenance page in the /fail body; healthchecks.io answered 413, the check waited on /start.
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        server.expect(requestTo(URL + "/fail"))
+                .andExpect(request -> {
+                    String body = ((org.springframework.mock.http.client.MockClientHttpRequest) request).getBodyAsString();
+                    assertThat(body).hasSizeLessThanOrEqualTo(HealthcheckPinger.MAX_BODY_CHARS)
+                            .startsWith("Job run 169").endsWith("(truncated)");
+                })
+                .andRespond(withSuccess());
+
+        new HealthcheckPinger(URL, builder).fail("Job run 169 FAILED: " + "x".repeat(300_000));
+        server.verify();
+    }
+
+    @Test
     void aFailedPingNeverThrows() {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
         server.expect(requestTo(URL + "/start")).andRespond(withServerError());
+        server.expect(requestTo(URL + "/start")).andRespond(withStatus(HttpStatus.PAYLOAD_TOO_LARGE));
         assertThatCode(() -> new HealthcheckPinger(URL, builder).start()).doesNotThrowAnyException();
         server.verify();
 

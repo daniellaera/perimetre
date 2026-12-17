@@ -12,6 +12,13 @@ spring:
   flyway:
     enabled: true
     locations: classpath:db/migration
+  task:
+    scheduling:
+      # More than one scheduler thread: a run stuck on SITG must not hold back the other jobs (dossiers 10:15,
+      # parcels 10:30, context 10:40). Each job keeps its own lock, and parcel/dossier relinks share an advisory
+      # lock, so jobs may overlap safely.
+      pool:
+        size: 3
 
 management:
   endpoints:

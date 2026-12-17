@@ -1,6 +1,5 @@
 package ch.perimetre.parcelle;
 
-import java.net.http.HttpClient;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -10,7 +9,6 @@ import java.util.function.Consumer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
 import ch.perimetre.sitg.ArcgisRetry;
@@ -26,7 +24,6 @@ class ArcgisLayerClient {
     private static final Logger log = LoggerFactory.getLogger(ArcgisLayerClient.class);
 
     static final int PAGE_SIZE = 1000;
-    static final Duration TIMEOUT = Duration.ofSeconds(60);
     static final String BASE = "https://vector.sitg.ge.ch/arcgis/rest/services/";
     // 7 decimals of a degree = ~1 cm, like the parcels, so building and zone edges still meet parcel edges.
     private static final int GEOMETRY_PRECISION = 7;
@@ -42,14 +39,14 @@ class ArcgisLayerClient {
 
     /** {@code layer} is the SITG service name, e.g. {@code CAD_BATIMENT_HORSOL}. */
     ArcgisLayerClient(String layer, String outFields, boolean geometry) {
-        this(layer, BASE + layer + "/FeatureServer/0/query", outFields, geometry, TIMEOUT, ArcgisRetry::sleep);
+        this(layer, BASE + layer + "/FeatureServer/0/query", outFields, geometry, ArcgisRetry.READ_TIMEOUT,
+                ArcgisRetry::sleep);
     }
 
     /** For tests: another URL, a short timeout, and a sleeper that records the backoff. */
     ArcgisLayerClient(String name, String queryUrl, String outFields, boolean geometry, Duration timeout,
             Consumer<Duration> sleeper) {
-        var requestFactory = new JdkClientHttpRequestFactory(HttpClient.newBuilder().connectTimeout(timeout).build());
-        requestFactory.setReadTimeout(timeout);
+        var requestFactory = ArcgisRetry.requestFactory(timeout);
         this.name = name;
         this.queryUrl = queryUrl;
         this.outFields = outFields;

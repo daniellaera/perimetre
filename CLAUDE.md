@@ -133,17 +133,30 @@ with `outFields=*`, `outSR=4326`, `f=geojson`, `orderByFields=objectid ASC`,
   still covers; 3 days would have alerted on 8 mornings. Over time the column also shows whether 10:15 gets each day's batch
   (normally `max_date_maj` = the day before the run). `changed` = events detected (NEW +
   GROUPE_CHANGE), not upserted rows (every re-fetched row is "updated"). RUNNING rows found at startup
-  (a restart mid-run) are marked FAILED. **Dead-man's switch** (`HealthcheckPinger`): with env
+  (a restart mid-run) are marked **ABORTED** (V11; FAILED before). **Dead-man's switch** (`HealthcheckPinger`): with env
   `HEALTHCHECK_PING_URL` (healthchecks.io), scheduled runs only POST `<url>/start`, then `<url>` on
   SUCCESS or `<url>/fail` (summary as body); manual runs ping only with `POST /admin/import?…&ping=true` (to turn
-  the check green after a fix). Unset/blank = no-op; a failed ping
+  the check green after a fix). Unset/blank = no-op; a failed ping is retried once after 2 s, then
   is a WARN (without the URL) and never fails the run; 10 s timeouts. The healthchecks.io check's
-  schedule must match `perimetre.import.incremental-cron`.
+  schedule must match `perimetre.import.incremental-cron`. **Every job (dossiers, parcels, context) always ends a
+  `/start` with a success or `/fail`** (`RunPings`, try-with-resources: an `Error` or a bug still sends `/fail`), and a
+  failure is reported by a **short reason** (`Failures.describe`: exception class + HTTP status line + the HTML page's
+  `<title>`, never the response body, ≤ 1,500 chars) in the ping, `error_message` and the summary line; ping bodies are
+  also cut to 10,000 chars. Why (2026-12-17): SITG answered 503 with a maintenance page holding base64 fonts, that
+  whole page went into `/fail`, healthchecks.io refused it with **413**, and the check, left on `/start`, went DOWN an
+  hour later as if the job had hung (it had failed in 9 s). **Run deadline** (`RunDeadline`, 20 min per run, per layer
+  for the context job): checked by `ArcgisRetry` before every SITG request, so a run fails at worst 20 min + one
+  request's timeout after it started. **Scheduler pool: 3 threads** (`spring.task.scheduling.pool.size`), so a stuck
+  run cannot hold back the other jobs; each job keeps its lock, and the parcel and context imports take the link
+  advisory lock as their transaction's first statement (`ParcelleRepository.lockLinks`), so they never interleave.
   At startup `ScheduleReport` logs one `Scheduled … cron "…", next run …` line per registered cron task
   (read from the scheduler, next run in Europe/Zurich).
-- **HTTP:** `RestClient` (JDK client), 60 s connect/read timeout. Per page, with a 2 s then 4 s backoff:
+- **HTTP:** `RestClient` (JDK client, `ArcgisRetry.requestFactory`, shared by every SITG client): 10 s connect, 60 s
+  read timeout, the read timeout covering the whole response body (Spring 7 cancels the exchange; tested with a body
+  that stalls after its headers). Per page, with a 2 s then 4 s backoff:
   up to 3 attempts on an I/O error (connection reset, which SITG does now and then; timeout; truncated
-  body), one retry on HTTP 5xx (SITG answers bad queries with a 500 HTML maintenance page). ArcGIS
+  body) and on HTTP 502/503/504, one retry on any other 5xx (SITG answers bad queries with a 500 HTML maintenance
+  page); the run's deadline is checked before each attempt. ArcGIS
   `{"error":…}` bodies with HTTP 200 fail the import without retry. One INFO log line per page.
 - **Data facts (2026-10):** ~20.9k dossiers modified since 2025-01-01 (~198k in the layer), 20–340
   stamped per day (fewest on Sundays and Mondays). SITG reloads the whole layer daily (object ids are
@@ -284,7 +297,7 @@ with a new `source`, not needed yet).
   statut, surface_m2, part_pct`; several polygons of one zone are summed). Lists are `[]` when empty, the scalars
   null. 200 dossiers weigh ~400 KB as JSON (Caddy gzips them), the query stays ~60 ms.
 
-## Data model (Flyway V1–V10)
+## Data model (Flyway V1–V11)
 
 - `dossier`: one row per SITG dossier (see "SITG import"); `dossier_geog_gist` on `(geom::geography)`.
 - `sync_state(source PK, last_run, bootstrapped)`: one row per source, `SIT_AUTOR_DOSSIER` and (V9)
@@ -314,9 +327,9 @@ with a new `source`, not needed yet).
   `fcm_message_id` (V4) is FCM's answer to a sent push (`projects/<id>/messages/<uuid>`; a summary
   push stamps all its rows with the same id); null for `LogPushSender` and failed pushes.
 - `job_run(id, job_name import-incremental|import-full, trigger SCHEDULED|MANUAL, started_at,
-  finished_at, status RUNNING|SUCCESS|FAILED|DISPATCH_FAILED|STALE_SOURCE, fetched, changed, notified,
+  finished_at, status RUNNING|SUCCESS|FAILED|DISPATCH_FAILED|STALE_SOURCE|ABORTED, fetched, changed, notified,
   pushes, fcm_errors, max_date_maj_sitg DATE, error_message)` (V5; V7 added `max_date_maj_sitg` and
-  STALE_SOURCE): one row per import run, see "Scheduling". `trigger` and `pushes` are not in the
+  STALE_SOURCE; V11 ABORTED): one row per import run, see "Scheduling". `trigger` and `pushes` are not in the
   original spec. Counters and `max_date_maj_sitg` are null on FAILED.
 
 ## Notifications (`ch.perimetre.notification`)
@@ -670,7 +683,10 @@ Setup (once per Firebase project; Android still needs steps 1 and 3):
   late is still fetched, every day of 2026; full ≥ 10 min after the incremental), `PushPlannerTest` (≤ 3 / > 3 summary rule counted in events, one push per event and
   device), `PushMessagesTest` (payload wording, label vocabulary, truncation, place names, summary per
   place), `AdminTokenFilterTest` (bearer check, prod requires a ≥ 32-char token),
-  `HealthcheckPingerTest` (no-op when unset, ping URLs, a failing ping never throws),
+  `HealthcheckPingerTest` (no-op when unset, ping URLs, a failing ping is retried once and never throws, a long
+  body is cut), `FailuresTest` (a 503 page is its status line and title), `RunPingsTest` (exactly one end ping, `/fail`
+  when a run ends by an `Error`), `SitgClientRetryTest` also: a body stalling after its headers times out, 503
+  retried up to 3 attempts, the run deadline stops retries and sends nothing once passed,
   `ScheduledZoneTest` (every cron `@Scheduled` names Europe/Zurich).
 - Context tests need the local DB running and apply pending Flyway migrations to it:
   `BackendApplicationTests`, and `PushPipelineIntegrationTest` (profile `dev`,
@@ -683,7 +699,9 @@ Setup (once per Firebase project; Android still needs steps 1 and 3):
   sent again after it, 404). `ImportJobRunTest` (SitgImporter and the pinger
   mocked, and the dispatcher): `job_run` row on success and FAILED on exception, DISPATCH_FAILED on a
   non-token push failure (an invalid token alone stays SUCCESS), `ping=true` on a manual run, STALE_SOURCE + `/fail` ping on a source
-  older than 4 days or an empty fetch, `/admin/job-runs` newest first with `max_date_maj_sitg`.
+  older than 4 days or an empty fetch, `/admin/job-runs` newest first with `max_date_maj_sitg`, a 503 maintenance
+  page → FAILED with a short reason in the row and the `/fail` ping, an `Error` → FAILED + `/fail`.
+  `JobRobustnessIntegrationTest`: a RUNNING row becomes ABORTED at startup; the scheduler has 3 threads.
   `SourceFreshnessTest` (unit): the 4-day boundary (a 3-day stamp gap is not stale), newest date of a run.
 - Parcels: `ParcelleLinkIntegrationTest` (spatial join on two adjacent test parcels in the lake, rolled back:
   inside / on the shared edge / 2 cm / 23 cm / 13 m away, relink replaces stale links, a changed or moved

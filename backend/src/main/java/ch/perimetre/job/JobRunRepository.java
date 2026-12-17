@@ -57,17 +57,21 @@ public class JobRunRepository {
                 .list();
     }
 
-    /** Runs are in-process (one backend), so a RUNNING row at startup was cut off by a restart. */
+    /**
+     * Runs are in-process (one backend), so a RUNNING row at startup was cut off by a restart or a crash: it becomes
+     * ABORTED. Its healthchecks.io {@code /start} got no end ping; the check goes DOWN after its grace period.
+     */
     @EventListener(ApplicationReadyEvent.class)
-    void markInterrupted() {
+    public int markAborted() {
         int rows = jdbc.sql("""
-                UPDATE job_run SET status = 'FAILED', finished_at = now(),
-                       error_message = 'interrupted: the backend stopped during the run'
+                UPDATE job_run SET status = 'ABORTED', finished_at = now(),
+                       error_message = 'aborted: the backend stopped during the run'
                 WHERE status = 'RUNNING'""")
                 .update();
         if (rows > 0) {
-            log.warn("Marked {} job_run row(s) left RUNNING by a restart as FAILED", rows);
+            log.warn("Marked {} job_run row(s) left RUNNING by a restart as ABORTED", rows);
         }
+        return rows;
     }
 
     private static JobRun map(ResultSet rs, int rowNum) throws SQLException {

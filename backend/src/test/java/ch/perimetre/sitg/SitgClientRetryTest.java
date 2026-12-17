@@ -23,6 +23,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.ResourceAccessException;
 
+import ch.perimetre.job.Failures;
+import ch.perimetre.job.RunDeadline;
+
 /**
  * SitgClient's retries against a raw local HTTP/1.1 server, so the real JDK client sees a real connection
  * reset, read timeout or truncated body (the 2026-10-27 dry run failed on "Connection reset"). The JDK
@@ -59,8 +62,14 @@ class SitgClientRetryTest {
             <html lang="en"><head><title>Error: Service Hosted/SIT_AUTOR_DOSSIER/MapServer not found </title></head>
             <body><b>Error: </b>Service Hosted/SIT_AUTOR_DOSSIER/MapServer not found <br/><b>Code: </b>404</body></html>""";
 
+    // SITG's 503 of 2026-12-17 (abridged): a maintenance page with base64-embedded fonts. Its full text in the
+    // /fail ping made healthchecks.io answer 413.
+    static final String MAINTENANCE_PAGE = "<!DOCTYPE html> <html> <head> <meta charset=\"utf-8\"> <title>Maintenance</title>"
+            + " <style> @font-face{font-family:'icomoon';src:url(\"data:application/vnd.ms-fontobject;base64,"
+            + "UAUAAKwEAAABAAIA".repeat(8_000) + "\")}</style></head><body>Maintenance en cours</body></html>";
+
     enum Reply {
-        RESET, HANG, TRUNCATED, ERROR_500, ARCGIS_ERROR, OK, OK_UPPER_CASE, NOT_FOUND, ARCGIS_NOT_FOUND,
+        RESET, HANG, STALLED_BODY, TRUNCATED, ERROR_500, ERROR_503, ARCGIS_ERROR, OK, OK_UPPER_CASE, NOT_FOUND, ARCGIS_NOT_FOUND,
         LAYER_OK, LAYER_WITHOUT_STATUT, LAYER_POLYGON
     }
 
@@ -137,6 +146,77 @@ class SitgClientRetryTest {
 
         assertThat(client.fetchModifiedSince(Instant.EPOCH)).hasSize(1);
         assertThat(requests).hasValue(3);
+    }
+
+    @Test
+    void aBodyThatStallsAfterTheHeadersTimesOut() {
+        // Headers arrive, then the body stops: the read timeout covers the body too (Spring 7's JDK factory), so the
+        // request ends instead of waiting for ever (each stall lasts 5 s: three of them end in < 4 s), and is retried
+        // like any I/O error.
+        script(Reply.STALLED_BODY, Reply.STALLED_BODY, Reply.STALLED_BODY);
+
+        long started = System.nanoTime();
+        assertThatThrownBy(() -> client.fetchModifiedSince(Instant.EPOCH))
+                .isInstanceOf(org.springframework.web.client.RestClientException.class)
+                .hasRootCauseInstanceOf(IOException.class); // the stream, closed by the timeout
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(4));
+        assertThat(requests).hasValue(SitgClient.MAX_ATTEMPTS);
+    }
+
+    @Test
+    void unavailableIsRetriedUpToThreeAttempts() {
+        script(Reply.ERROR_503, Reply.ERROR_503, Reply.OK);
+
+        assertThat(client.fetchModifiedSince(Instant.EPOCH)).hasSize(1);
+        assertThat(requests).hasValue(3);
+        assertThat(sleeps).containsExactly(Duration.ofSeconds(2), Duration.ofSeconds(4));
+    }
+
+    @Test
+    void aLongMaintenanceFailsWithAShortReason() {
+        script(Reply.ERROR_503, Reply.ERROR_503, Reply.ERROR_503, Reply.OK);
+
+        assertThatThrownBy(() -> client.fetchModifiedSince(Instant.EPOCH))
+                .isInstanceOf(HttpServerErrorException.ServiceUnavailable.class)
+                .satisfies(e -> assertThat(Failures.describe(e))
+                        .isEqualTo("HttpServerErrorException$ServiceUnavailable: HTTP 503 Service Unavailable"
+                                + " (page \"Maintenance\")"));
+        assertThat(requests).hasValue(3);
+    }
+
+    @Test
+    void aRunPastItsDeadlineSendsNoRequest() {
+        script(Reply.OK);
+
+        try (RunDeadline deadline = RunDeadline.start(Duration.ZERO)) {
+            assertThatThrownBy(() -> client.fetchModifiedSince(Instant.EPOCH))
+                    .isInstanceOf(RunDeadline.ExceededException.class)
+                    .hasMessageContaining("run deadline of 0 s exceeded before SITG at offset 0 (attempt 1)");
+        }
+        assertThat(requests).hasValue(0);
+    }
+
+    @Test
+    void theDeadlineStopsRetriesOfAHangingSource() {
+        // Each attempt times out after 500 ms; the deadline (750 ms) passes during the second one, so there is no
+        // third attempt although the retry policy would allow it.
+        script(Reply.HANG, Reply.HANG, Reply.OK);
+
+        try (RunDeadline deadline = RunDeadline.start(Duration.ofMillis(750))) {
+            assertThatThrownBy(() -> client.fetchModifiedSince(Instant.EPOCH))
+                    .isInstanceOf(RunDeadline.ExceededException.class);
+        }
+        assertThat(requests).hasValue(2);
+    }
+
+    @Test
+    void noDeadlineOutsideARun() {
+        try (RunDeadline deadline = RunDeadline.start(Duration.ZERO)) {
+            // closed right away
+        }
+        script(Reply.OK);
+
+        assertThat(client.fetchModifiedSince(Instant.EPOCH)).hasSize(1);
     }
 
     @Test
@@ -247,12 +327,19 @@ class SitgClientRetryTest {
             switch (reply == null ? Reply.OK : reply) {
                 case RESET -> socket.setSoLinger(true, 0); // close() now sends RST before any response byte
                 case HANG -> Thread.sleep(5_000);
+                case STALLED_BODY -> {
+                    out.write(head(200, PAGE.length()));
+                    out.write(PAGE.substring(0, 40).getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    Thread.sleep(5_000);
+                }
                 case TRUNCATED -> {
                     out.write(head(200, PAGE.length()));
                     out.write(PAGE.substring(0, 40).getBytes(StandardCharsets.UTF_8));
                     out.flush();
                 }
                 case ERROR_500 -> write(out, 500, "<html>maintenance</html>");
+                case ERROR_503 -> write(out, 503, MAINTENANCE_PAGE);
                 case ARCGIS_ERROR -> write(out, 200, """
                         {"error":{"code":400,"message":"Invalid query","details":[]}}""");
                 case OK -> write(out, 200, PAGE);
@@ -299,6 +386,7 @@ class SitgClientRetryTest {
         String reason = switch (status) {
             case 200 -> " OK";
             case 404 -> " Not Found";
+            case 503 -> " Service Unavailable";
             default -> " Internal Server Error";
         };
         return ("HTTP/1.1 " + status + reason + "\r\n"
