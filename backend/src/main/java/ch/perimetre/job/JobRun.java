@@ -25,16 +25,20 @@ public record JobRun(
         Integer pushes,
         Integer fcmErrors,
         LocalDate maxDateMajSitg,
-        String errorMessage) {
+        String errorMessage,
+        Long retryOf) {
 
     public enum Trigger {
-        SCHEDULED, MANUAL
+        // RETRY: the deferred retry of a scheduled run that failed on a temporary error (retry_of = that run).
+        SCHEDULED, MANUAL, RETRY
     }
 
     public enum Status {
         // STALE_SOURCE: the run completed, but the newest date_maj_2 it fetched is older than 4 days.
         // ABORTED: found RUNNING at startup (the backend stopped during the run, V11).
-        RUNNING, SUCCESS, FAILED, DISPATCH_FAILED, STALE_SOURCE, ABORTED
+        // FAILED_RETRYING: failed on a temporary error, a deferred retry was scheduled (V12); the retry's own row
+        // points back with retry_of. Becomes FAILED when the retry is superseded or lost by a restart.
+        RUNNING, SUCCESS, FAILED, DISPATCH_FAILED, STALE_SOURCE, ABORTED, FAILED_RETRYING
     }
 
     /** What a finished run counted and the newest date_maj_2 it saw; all null when the import itself failed. */

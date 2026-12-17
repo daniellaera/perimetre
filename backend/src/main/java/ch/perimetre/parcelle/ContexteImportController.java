@@ -25,12 +25,18 @@ class ContexteImportController {
      * Runs one layer ({@code source}: batiments, adresses, zones, lieux-dits) or all of them (default), in that
      * order. {@code mode=incremental} (default) or {@code full}; only the buildings have an incremental mode,
      * and the first run of each layer is full. 409 if one is already running, 400 for an unknown source or mode.
+     * {@code ping=true} reports the run to CONTEXTE_HEALTHCHECK_PING_URL like a scheduled one (all layers run, then
+     * one success or /fail).
      */
     @PostMapping("/admin/import/contexte")
     List<ContexteJob.RunResult> runImport(@RequestParam(defaultValue = "all") String source,
-            @RequestParam(defaultValue = "incremental") String mode) {
+            @RequestParam(defaultValue = "incremental") String mode,
+            @RequestParam(defaultValue = "false") boolean ping) {
         try {
-            return job.run(job.select(source), ImportMode.parse(mode), Trigger.MANUAL);
+            List<LayerImporter> selected = job.select(source);
+            ImportMode parsed = ImportMode.parse(mode);
+            return ping ? job.runPinged(selected, parsed, Trigger.MANUAL, java.util.Map.of())
+                    : job.run(selected, parsed, Trigger.MANUAL);
         } catch (IllegalArgumentException e) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, e.getMessage());
         }

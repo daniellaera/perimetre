@@ -4,7 +4,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,10 +33,33 @@ public class JobRunRepository {
 
     /** Inserts a RUNNING row and returns its id. */
     public long start(String jobName, Trigger trigger) {
-        return jdbc.sql("INSERT INTO job_run (job_name, trigger, status) VALUES (?, ?, 'RUNNING') RETURNING id")
-                .params(jobName, trigger.name())
+        return start(jobName, trigger, null);
+    }
+
+    /** Inserts a RUNNING row and returns its id; {@code retryOf} = the failed run a deferred retry repeats. */
+    public long start(String jobName, Trigger trigger, Long retryOf) {
+        return jdbc.sql("INSERT INTO job_run (job_name, trigger, status, retry_of) VALUES (?, ?, 'RUNNING', ?) RETURNING id")
+                .params(jobName, trigger.name(), retryOf)
                 .query(Long.class)
                 .single();
+    }
+
+    /** FAILED → FAILED_RETRYING: a deferred retry was scheduled for these runs. */
+    public void markRetrying(Collection<Long> ids) {
+        if (!ids.isEmpty()) {
+            jdbc.sql("UPDATE job_run SET status = 'FAILED_RETRYING' WHERE id = ANY(CAST(:ids AS bigint[]))")
+                    .param("ids", ids.toArray(Long[]::new)).update();
+        }
+    }
+
+    /** FAILED_RETRYING → FAILED, saying why the retry did not run (superseded by a scheduled run...). */
+    public void retryDropped(Collection<Long> ids, String why) {
+        if (!ids.isEmpty()) {
+            jdbc.sql("""
+                    UPDATE job_run SET status = 'FAILED', error_message = left(error_message || ' (' || :why || ')', 2000)
+                    WHERE id = ANY(CAST(:ids AS bigint[])) AND status = 'FAILED_RETRYING'""")
+                    .param("why", why).param("ids", ids.toArray(Long[]::new)).update();
+        }
     }
 
     public void finish(long id, Status status, Counters counters, String errorMessage) {
@@ -74,6 +99,26 @@ public class JobRunRepository {
         return rows;
     }
 
+    /**
+     * Deferred retries live in memory: a FAILED_RETRYING row that no retry row points to was waiting for a retry
+     * that a restart wiped out. It becomes FAILED, with a WARN per run; the next scheduled run catches up (3-day
+     * overlap). Returns the ids.
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public List<Long> markLostRetries() {
+        List<Map<String, Object>> lost = jdbc.sql("""
+                UPDATE job_run j SET status = 'FAILED',
+                       error_message = left(error_message || ' (deferred retry lost: the backend restarted)', 2000)
+                WHERE status = 'FAILED_RETRYING' AND NOT EXISTS (SELECT 1 FROM job_run r WHERE r.retry_of = j.id)
+                RETURNING id, job_name, started_at""")
+                .query().listOfRows();
+        for (Map<String, Object> row : lost) {
+            log.warn("Deferred retry of job_run {} {} (started {}) was pending and is lost: the backend restarted;"
+                    + " the next scheduled run catches up", row.get("id"), row.get("job_name"), row.get("started_at"));
+        }
+        return lost.stream().map(row -> ((Number) row.get("id")).longValue()).toList();
+    }
+
     private static JobRun map(ResultSet rs, int rowNum) throws SQLException {
         return new JobRun(
                 rs.getLong("id"),
@@ -89,7 +134,8 @@ public class JobRunRepository {
                 rs.getObject("pushes", Integer.class),
                 rs.getObject("fcm_errors", Integer.class),
                 rs.getObject("max_date_maj_sitg", LocalDate.class),
-                rs.getString("error_message"));
+                rs.getString("error_message"),
+                rs.getObject("retry_of", Long.class));
     }
 
     private static String truncate(String value) {

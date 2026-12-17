@@ -149,6 +149,19 @@ with `outFields=*`, `outSR=4326`, `f=geojson`, `orderByFields=objectid ASC`,
   request's timeout after it started. **Scheduler pool: 3 threads** (`spring.task.scheduling.pool.size`), so a stuck
   run cannot hold back the other jobs; each job keeps its lock, and the parcel and context imports take the link
   advisory lock as their transaction's first statement (`ParcelleRepository.lockLinks`), so they never interleave.
+  **Deferred retry** (`DeferredRetries`, all three jobs, since 2026-12-17): a **scheduled** run that fails on a
+  **temporary** error (`Failures.isTransient`: HTTP 502/503/504, an I/O error = timeout, connection refused/reset, body
+  cut off, or the run deadline; never 4xx, 500, parsing, a refused source or a data error) once its in-run attempts are
+  used up ends **FAILED_RETRYING** and pings **`/log`** (same short summary + `retry_at=`), not `/fail`; ONE retry runs
+  `perimetre.jobs.retry-delay` later (env `JOB_RETRY_DELAY`, default **45 min**, inside the checks' 1 h grace). The retry
+  is a normal run (trigger **RETRY**, `retry_of` = the failed run; the job's lock, the 20-min deadline, its own `/start`
+  then success or `/fail`) and is never retried itself. The context job retries only its failed layers, and only when
+  every failed layer failed on a temporary error. One pending retry per job (`import`, `parcelle`, `contexte`); the
+  next scheduled run of the same job supersedes it (Sundays: the full runs at 10:45 / 11:15 come before the retries of
+  10:15 / 10:30); the failed row then becomes FAILED "(deferred retry superseded…)". A retry that finds the lock held
+  is dropped with `/fail`. Retries live in memory: at startup `JobRunRepository.markLostRetries` turns every
+  FAILED_RETRYING row without a retry row into FAILED "(deferred retry lost: the backend restarted)" with a WARN each;
+  the 3-day overlap catches up. Manual runs (with or without `ping=true`) are never retried.
   At startup `ScheduleReport` logs one `Scheduled … cron "…", next run …` line per registered cron task
   (read from the scheduler, next run in Europe/Zurich).
 - **HTTP:** `RestClient` (JDK client, `ArcgisRetry.requestFactory`, shared by every SITG client): 10 s connect, 60 s
@@ -297,7 +310,7 @@ with a new `source`, not needed yet).
   statut, surface_m2, part_pct`; several polygons of one zone are summed). Lists are `[]` when empty, the scalars
   null. 200 dossiers weigh ~400 KB as JSON (Caddy gzips them), the query stays ~60 ms.
 
-## Data model (Flyway V1–V11)
+## Data model (Flyway V1–V12)
 
 - `dossier`: one row per SITG dossier (see "SITG import"); `dossier_geog_gist` on `(geom::geography)`.
 - `sync_state(source PK, last_run, bootstrapped)`: one row per source, `SIT_AUTOR_DOSSIER` and (V9)
@@ -327,9 +340,10 @@ with a new `source`, not needed yet).
   `fcm_message_id` (V4) is FCM's answer to a sent push (`projects/<id>/messages/<uuid>`; a summary
   push stamps all its rows with the same id); null for `LogPushSender` and failed pushes.
 - `job_run(id, job_name import-incremental|import-full, trigger SCHEDULED|MANUAL, started_at,
-  finished_at, status RUNNING|SUCCESS|FAILED|DISPATCH_FAILED|STALE_SOURCE|ABORTED, fetched, changed, notified,
-  pushes, fcm_errors, max_date_maj_sitg DATE, error_message)` (V5; V7 added `max_date_maj_sitg` and
-  STALE_SOURCE; V11 ABORTED): one row per import run, see "Scheduling". `trigger` and `pushes` are not in the
+  finished_at, status RUNNING|SUCCESS|FAILED|DISPATCH_FAILED|STALE_SOURCE|ABORTED|FAILED_RETRYING, fetched, changed,
+  notified, pushes, fcm_errors, max_date_maj_sitg DATE, error_message, retry_of → job_run)` (V5; V7 added
+  `max_date_maj_sitg` and STALE_SOURCE; V11 ABORTED; V12 FAILED_RETRYING, `retry_of` and trigger RETRY, see "Deferred
+  retry"): one row per import run, see "Scheduling". `trigger` and `pushes` are not in the
   original spec. Counters and `max_date_maj_sitg` are null on FAILED.
 
 ## Notifications (`ch.perimetre.notification`)
@@ -394,10 +408,12 @@ with a new `source`, not needed yet).
   (no event, no notification row; an invalid token is reported, not counted). Returns `{subscriptionId,
   idDossier, title, body, status, fcmMessageId, error}`; 404 for an unknown subscription or an empty
   radius. The way to check FCM on prod without waiting for the 10:15 import.
-- `POST /admin/import/parcelles?mode=incremental|full` (default incremental; the first run is always full):
+- `POST /admin/import/parcelles?mode=incremental|full&ping=false|true` (default incremental; the first run is always
+  full; `ping=true` reports to `PARCELLE_HEALTHCHECK_PING_URL` like a scheduled run):
   parcel import + relink, synchronous, `{jobRunId, mode, fetched, changed, removed, relinked, durationMs}`;
   409 when one is already running, 400 for an unknown mode (see "Parcels").
-- `POST /admin/import/contexte?source=…&mode=…`: buildings, addresses, zones, local names (see "Parcel context").
+- `POST /admin/import/contexte?source=…&mode=…&ping=false|true`: buildings, addresses, zones, local names (see "Parcel
+  context"); `ping=true` reports to `CONTEXTE_HEALTHCHECK_PING_URL` (every selected layer runs, then one end ping).
 - `GET /admin/job-runs?limit=20` (1–200): `job_run` rows newest first (`started_at DESC, id DESC`),
   snake_case, plus `duration_ms`; `status` and `max_date_maj_sitg` tell whether SITG's data was fresh.
 - **`/admin/**` auth** (`ch.perimetre.admin`): a servlet filter on `/admin/*` wants
@@ -702,6 +718,11 @@ Setup (once per Firebase project; Android still needs steps 1 and 3):
   older than 4 days or an empty fetch, `/admin/job-runs` newest first with `max_date_maj_sitg`, a 503 maintenance
   page → FAILED with a short reason in the row and the `/fail` ping, an `Error` → FAILED + `/fail`.
   `JobRobustnessIntegrationTest`: a RUNNING row becomes ABORTED at startup; the scheduler has 3 threads.
+  Deferred retry: `DeferredRetryIntegrationTest` (real scheduler and job_run, delay 0.5 s, not transactional, rows
+  deleted afterwards: 503 → `/log` → retry `/start` + success, never `/fail`; retry fails → `/fail`, no second retry;
+  404 → `/fail` at once; the next scheduled run supersedes a pending retry; restart → lost retry marked FAILED),
+  `ParcelContextRetryTest` (unit: same for parcels, context retries only the failed layers, a data error in any layer =
+  no retry, manual pinged runs never retried), `FailuresTest` (what counts as temporary).
   `SourceFreshnessTest` (unit): the 4-day boundary (a 3-day stamp gap is not stale), newest date of a run.
 - Parcels: `ParcelleLinkIntegrationTest` (spatial join on two adjacent test parcels in the lake, rolled back:
   inside / on the shared edge / 2 cm / 23 cm / 13 m away, relink replaces stale links, a changed or moved

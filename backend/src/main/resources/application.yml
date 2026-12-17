@@ -53,6 +53,10 @@ perimetre:
     # Daily: the buildings (incremental); Sundays: all four. Optional dead-man's switch: CONTEXTE_HEALTHCHECK_PING_URL.
     incremental-cron: ${CONTEXTE_INCREMENTAL_CRON:0 40 10 * * *}
     full-cron: ${CONTEXTE_FULL_CRON:0 30 11 * * SUN}
+  jobs:
+    # A scheduled run that fails on a temporary SITG error (502/503/504, timeout, connection) gets ONE retry this much
+    # later (DeferredRetries): inside the healthchecks.io grace (1 h), after most SITG maintenance windows.
+    retry-delay: ${JOB_RETRY_DELAY:PT45M}
   subscriptions:
     # Technical safety cap per device (app installation); POST /devices/{id}/subscriptions answers 409 above it.
     max-per-device: ${SUBSCRIPTIONS_MAX_PER_DEVICE:25}

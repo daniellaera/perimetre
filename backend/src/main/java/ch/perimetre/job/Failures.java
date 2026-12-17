@@ -1,8 +1,10 @@
 package ch.perimetre.job;
 
+import java.io.IOException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestClientResponseException;
 
 /**
@@ -21,6 +23,31 @@ public final class Failures {
             Pattern.CASE_INSENSITIVE);
 
     private Failures() {
+    }
+
+    /**
+     * True for a failure worth a deferred retry ({@link DeferredRetries}): HTTP 502, 503 or 504, an I/O error
+     * (connection refused or reset, connect or read timeout, a body cut off) or the run's {@link RunDeadline},
+     * anywhere in the cause chain. Any other HTTP status (4xx, 500: SITG's answer to a bad query), a parsing error
+     * (Jackson 3's exceptions are not {@link IOException}s), a refused source ({@code SitgSourceException}) or a
+     * data error is not: retrying would fail the same way.
+     */
+    public static boolean isTransient(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof RunDeadline.ExceededException) {
+                return true;
+            }
+            if (t instanceof RestClientResponseException r) {
+                return r instanceof HttpServerErrorException && switch (r.getStatusCode().value()) {
+                    case 502, 503, 504 -> true;
+                    default -> false;
+                };
+            }
+            if (t instanceof IOException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static String describe(Throwable e) {

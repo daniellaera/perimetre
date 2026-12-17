@@ -68,6 +68,9 @@ class ImportJobRunTest {
     @Autowired
     MockMvc mvc;
 
+    @Autowired
+    ch.perimetre.job.DeferredRetries retries;
+
     @BeforeEach
     void noPushes() {
         when(dispatcher.dispatch(any())).thenReturn(DispatchResult.NONE);
@@ -212,9 +215,11 @@ class ImportJobRunTest {
     }
 
     @Test
-    void sitgInMaintenanceFailsWithAShortReasonInTheRowAndThePing() {
+    void sitgInMaintenanceGetsAShortReasonAndADeferredRetry() {
         // 2026-12-17: SITG answered 503 with a maintenance page; the whole page went into the /fail ping and
-        // healthchecks.io refused it (413). The row and the ping now carry the status line only.
+        // healthchecks.io refused it (413). The row and the ping now carry the status line only, and a scheduled run
+        // failing on such a temporary error ends FAILED_RETRYING with a /log ping (DeferredRetryIntegrationTest
+        // follows the retry itself).
         String page = SitgClientRetryTest.MAINTENANCE_PAGE;
         when(importer.run(ImportMode.INCREMENTAL)).thenThrow(HttpServerErrorException.create(
                 "503 Service Unavailable: \"" + page + "\"", HttpStatus.SERVICE_UNAVAILABLE, "Service Unavailable",
@@ -225,13 +230,30 @@ class ImportJobRunTest {
 
         String reason = "HttpServerErrorException$ServiceUnavailable: HTTP 503 Service Unavailable (page \"Maintenance\")";
         Map<String, Object> row = row(jdbc.sql("SELECT max(id) FROM job_run").query(Long.class).single());
-        assertThat(row).containsEntry("status", "FAILED").containsEntry("error_message", reason);
+        assertThat(row).containsEntry("status", "FAILED_RETRYING").containsEntry("error_message", reason);
         verify(pinger).start();
         org.mockito.ArgumentCaptor<String> body = org.mockito.ArgumentCaptor.forClass(String.class);
-        verify(pinger).fail(body.capture());
-        assertThat(body.getValue()).contains("import-incremental (SCHEDULED) FAILED")
-                .endsWith(" error=" + reason).hasSizeLessThan(400);
+        verify(pinger).log(body.capture());
+        assertThat(body.getValue()).contains("import-incremental (SCHEDULED) FAILED_RETRYING")
+                .contains(" error=" + reason + " retry_at=").hasSizeLessThan(400);
+        verify(pinger, never()).fail(anyString());
         verify(pinger, never()).success(anyString());
+        retries.supersede(ImportJob.JOB); // drop the pending retry (45 min) of this rolled-back run
+    }
+
+    @Test
+    void aManualRunFailingOnATemporaryErrorIsNotRetried() {
+        when(importer.run(ImportMode.INCREMENTAL)).thenThrow(HttpServerErrorException.create(
+                HttpStatus.SERVICE_UNAVAILABLE, "Service Unavailable", new HttpHeaders(), new byte[0],
+                StandardCharsets.UTF_8));
+
+        assertThatThrownBy(() -> job.run(ImportMode.INCREMENTAL, Trigger.MANUAL, true))
+                .isInstanceOf(HttpServerErrorException.class);
+
+        assertThat(row(jdbc.sql("SELECT max(id) FROM job_run").query(Long.class).single()))
+                .containsEntry("status", "FAILED");
+        verify(pinger).fail(contains("(MANUAL) FAILED"));
+        assertThat(retries.pendingAt(ImportJob.JOB)).isNull();
     }
 
     @Test

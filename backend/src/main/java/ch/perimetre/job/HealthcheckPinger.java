@@ -66,6 +66,11 @@ public class HealthcheckPinger {
         ping("/fail", body);
     }
 
+    /** {@code <url>/log}: an event in the check's log, neither success nor failure (a deferred retry is coming). */
+    public void log(String body) {
+        ping("/log", body);
+    }
+
     private void ping(String suffix, String body) {
         if (url.isEmpty()) {
             return;

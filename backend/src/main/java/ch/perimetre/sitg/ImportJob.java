@@ -3,6 +3,7 @@ package ch.perimetre.sitg;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.List;
 import java.time.ZoneOffset;
 import java.util.Locale;
 import java.util.concurrent.locks.ReentrantLock;
@@ -14,6 +15,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.bind.annotation.ResponseStatus;
 
+import ch.perimetre.job.DeferredRetries;
 import ch.perimetre.job.Failures;
 import ch.perimetre.job.HealthcheckPinger;
 import ch.perimetre.job.JobRun.Counters;
@@ -32,13 +34,17 @@ import ch.perimetre.notification.NotificationDispatcher.DispatchResult;
  * STALE_SOURCE (pinged as a failure): SITG normally publishes every day. A run whose dispatch threw, or where a
  * push failed for another reason than an invalid token, ends DISPATCH_FAILED (pinged as a failure too).
  * Every run has a {@link RunDeadline} and, when it pings, always ends with a success or {@code /fail} ping
- * ({@link RunPings}), whatever ended it; failures are reported by a short reason ({@link Failures}).
+ * ({@link RunPings}), whatever ended it; failures are reported by a short reason ({@link Failures}). A scheduled
+ * run that fails on a temporary error gets one deferred retry ({@link DeferredRetries}): {@code /log}, not
+ * {@code /fail}, and FAILED_RETRYING.
  */
 @Component
 class ImportJob {
 
     private static final Logger log = LoggerFactory.getLogger(ImportJob.class);
     private static final String ZONE = "Europe/Zurich";
+    /** This job's key for {@link DeferredRetries}: incremental and full runs share the lock and the check. */
+    static final String JOB = "import";
     // 4, not 3: SITG's stamps have 3-day gaps a few times a year (e.g. 2026-10-10 → 13), which the 3-day
     // cursor still covers; on 2025-01..2026-10 only the 5-day outage of 2025-05-16 would have alerted.
     static final Duration MAX_SOURCE_AGE = Duration.ofDays(4);
@@ -47,14 +53,16 @@ class ImportJob {
     private final NotificationDispatcher dispatcher;
     private final JobRunRepository runs;
     private final HealthcheckPinger pinger;
+    private final DeferredRetries retries;
     private final ReentrantLock lock = new ReentrantLock();
 
     ImportJob(SitgImporter importer, NotificationDispatcher dispatcher, JobRunRepository runs,
-            HealthcheckPinger pinger) {
+            HealthcheckPinger pinger, DeferredRetries retries) {
         this.importer = importer;
         this.dispatcher = dispatcher;
         this.runs = runs;
         this.pinger = pinger;
+        this.retries = retries;
     }
 
     record RunResult(long jobRunId, ImportMode mode, long fetched, long inserted, long updated, int events,
@@ -94,30 +102,34 @@ class ImportJob {
      * @throws ImportAlreadyRunningException when another run holds the lock
      */
     RunResult run(ImportMode mode, Trigger trigger, boolean ping) {
+        return run(mode, trigger, ping, null);
+    }
+
+    private RunResult run(ImportMode mode, Trigger trigger, boolean ping, Long retryOf) {
         if (!lock.tryLock()) {
             throw new ImportAlreadyRunningException();
         }
         try {
-            return runLocked(mode, trigger, ping);
+            return runLocked(mode, trigger, ping, retryOf);
         } finally {
             lock.unlock();
         }
     }
 
-    private RunResult runLocked(ImportMode mode, Trigger trigger, boolean ping) {
+    private RunResult runLocked(ImportMode mode, Trigger trigger, boolean ping, Long retryOf) {
         try (RunPings pings = RunPings.start(pinger, ping);
                 RunDeadline deadline = RunDeadline.start(RunDeadline.DEFAULT)) {
-            return runReporting(mode, trigger, pings);
+            return runReporting(mode, trigger, pings, retryOf);
         }
     }
 
-    private RunResult runReporting(ImportMode mode, Trigger trigger, RunPings pings) {
+    private RunResult runReporting(ImportMode mode, Trigger trigger, RunPings pings, Long retryOf) {
         String jobName = "import-" + mode.name().toLowerCase(Locale.ROOT);
         long start = System.nanoTime();
         Instant startedAt = Instant.now();
         Long runId = null;
         try {
-            runId = runs.start(jobName, trigger);
+            runId = runs.start(jobName, trigger, retryOf);
             SitgImporter.ImportResult imported = importer.run(mode);
             DispatchResult dispatched;
             String dispatchError = null;
@@ -170,20 +182,60 @@ class ImportJob {
             }
             String summary = summary(runId, jobName, trigger, Status.FAILED, Counters.NONE, elapsedMs(start))
                     + " error=" + reason;
-            log.info(summary);
-            pings.fail(summary);
+            Instant retryAt = trigger == Trigger.SCHEDULED && Failures.isTransient(e) ? deferRetry(mode, runId) : null;
+            if (retryAt == null) {
+                log.info(summary);
+                pings.fail(summary);
+            } else {
+                summary = summary.replace(" FAILED: ", " FAILED_RETRYING: ") + " retry_at="
+                        + DeferredRetries.format(retryAt);
+                log.info(summary);
+                pings.log(summary);
+            }
             throw e;
         }
     }
 
     private void runScheduled(ImportMode mode) {
+        retries.supersede(JOB);
         try {
             run(mode, Trigger.SCHEDULED);
         } catch (ImportAlreadyRunningException e) {
             log.warn("Scheduled {} import skipped: another import is running", mode);
         } catch (RuntimeException e) {
             // SitgImporter has already logged the failure with its stack trace.
-            log.error("Scheduled {} import failed: {}", mode, Failures.describe(e));
+            Instant retryAt = retries.pendingAt(JOB);
+            if (retryAt == null) {
+                log.error("Scheduled {} import failed: {}", mode, Failures.describe(e));
+            } else {
+                log.warn("Scheduled {} import failed on a temporary error, deferred retry at {}: {}", mode,
+                        DeferredRetries.format(retryAt), Failures.describe(e));
+            }
+        }
+    }
+
+    /** Schedules the one deferred retry of a failed scheduled run; null when it could not be scheduled. */
+    private Instant deferRetry(ImportMode mode, Long failedRunId) {
+        try {
+            List<Long> ids = failedRunId == null ? List.of() : List.of(failedRunId);
+            return retries.schedule(JOB, ids, () -> runRetry(mode, failedRunId, ids));
+        } catch (RuntimeException e) {
+            log.error("Could not schedule the deferred retry of import {}: {}", mode, Failures.describe(e));
+            return null;
+        }
+    }
+
+    /** The deferred retry: a normal run (lock, deadline, its own /start then success or /fail), never retried. */
+    private void runRetry(ImportMode mode, Long failedRunId, List<Long> ids) {
+        try {
+            run(mode, Trigger.RETRY, true, failedRunId);
+        } catch (ImportAlreadyRunningException e) {
+            log.warn("Deferred retry of {} import skipped: another import is running", mode);
+            runs.retryDropped(ids, "deferred retry skipped: another import was running");
+            pinger.fail("Deferred retry of " + mode + " import (job_run " + ids
+                    + ") skipped: another import was running");
+        } catch (RuntimeException e) {
+            log.error("Deferred retry of {} import failed: {}", mode, Failures.describe(e));
         }
     }
 
